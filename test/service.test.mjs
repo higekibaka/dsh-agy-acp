@@ -1,0 +1,1123 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const plugin = require('../index.js');
+const { AgyAcpService } = require('../src/service.js');
+const {
+  ACP_METHODS,
+  PLUGIN_ID,
+  PROVIDER_ID,
+  SERVICE_NAME,
+  TYPERT_SERVICE_NAME,
+  extractFullCommand,
+  normalizeUsageSummary,
+  parseAgyUsageCliJson,
+  redactSensitiveText,
+} = require('../src/protocol.js');
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MOCK_SERVER = path.join(__dirname, 'mock-acp-server.mjs');
+
+function createService(config = {}, extra = {}) {
+  return new AgyAcpService({
+    config: {
+      agyExecutable: process.execPath,
+      ...config,
+    },
+    spawnArgs: [MOCK_SERVER],
+    ...extra,
+  });
+}
+
+test('normalizeModelSpec supports agy-acp/*, agy/*, aliases, and rejects foreign providers', () => {
+  const service = createService();
+  try {
+    assert.deepEqual(service.normalizeModelSpec('agy-acp/gemini-4-neon-high'), {
+      ok: true,
+      modelId: 'gemini-4-neon-high',
+      canonicalKey: 'agy-acp/gemini-4-neon-high',
+    });
+    assert.deepEqual(service.normalizeModelSpec('agy/neon'), {
+      ok: true,
+      modelId: 'gemini-4-neon-high',
+      canonicalKey: 'agy-acp/gemini-4-neon-high',
+    });
+    assert.deepEqual(service.normalizeModelSpec('agy/opus'), {
+      ok: true,
+      modelId: 'claude-opus-5-5-high',
+      canonicalKey: 'agy-acp/claude-opus-5-5-high',
+    });
+    assert.deepEqual(service.normalizeModelSpec('agy/hydrogen'), {
+      ok: true,
+      modelId: 'gemini-4-hydrogen-high',
+      canonicalKey: 'agy-acp/gemini-4-hydrogen-high',
+    });
+    assert.deepEqual(service.normalizeModelSpec('agy/carbon'), {
+      ok: true,
+      modelId: 'gemini-4-carbon-high',
+      canonicalKey: 'agy-acp/gemini-4-carbon-high',
+    });
+    assert.deepEqual(service.normalizeModelSpec('agy/orchestrator'), {
+      ok: true,
+      modelId: 'gemini-pro-orchestrator',
+      canonicalKey: 'agy-acp/gemini-pro-orchestrator',
+    });
+
+    assert.equal(service.normalizeModelSpec('openai/gpt-5').ok, false);
+    assert.equal(service.normalizeModelSpec('').ok, false);
+    assert.equal(service.normalizeModelSpec('agy/bad model with space').ok, false);
+    // Prototype keys must not collide with MODEL_ALIASES
+    assert.equal(service.normalizeModelSpec('agy/toString').modelId, 'toString');
+    assert.equal(service.normalizeModelSpec('agy/constructor').modelId, 'constructor');
+
+    // extractFullCommand falls back to rawInput when args is {} and handles string rawInput
+    assert.equal(extractFullCommand('execute', {}, { CommandLine: 'npm test' }), 'npm test');
+    assert.equal(extractFullCommand('execute', {}, 'git status'), 'git status');
+
+    // normalizeUsageSummary preserves cacheWriteTokens
+    assert.deepEqual(
+      normalizeUsageSummary({
+        inputTokens: 100,
+        cachedReadTokens: 200,
+        cachedWriteTokens: 50,
+        outputTokens: 30,
+        thoughtTokens: 10,
+      }),
+      {
+        inputTokens: 100,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 50,
+        outputTokens: 30,
+        reasoningTokens: 10,
+        totalTokens: 380,
+      }
+    );
+  } finally {
+    service.dispose();
+  }
+});
+
+test('peekModels is sync zero-subprocess and listModels({ probe: true }) probes mock ACP catalog', async () => {
+  const service = createService();
+  try {
+    const before = service.peekModels();
+    assert.ok(before.length > 0);
+    assert.equal(service.client, null);
+
+    const probed = await service.listModels({ probe: true });
+    assert.equal(probed.length, 5);
+    assert.ok(probed.some((m) => m.id === 'gemini-4-hydrogen-low' && m.thoughtLevel === 'low'));
+    assert.equal(service.isolatedAcpSessions.size, 0);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Interactive permission flow: fullCommand untruncated+redacted, diffTruncated flagged, autoApproveReadOnly works', async () => {
+  const service = createService({ autoApproveReadOnly: true });
+  try {
+    // 1. Read permission is auto-approved
+    let readReply = '';
+    await service.runChatTurn({
+      sessionId: 'sess-perm-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[need-read-perm]' }],
+      onEvent: (ev) => {
+        if (ev.type === 'text') readReply += ev.text;
+      },
+    });
+    assert.equal(readReply, 'Read allowed: 42');
+    assert.equal(service.getSessionSnapshot('sess-perm-1').pendingPermissions.length, 0);
+
+    // 2. Long execute command keeps FULL untruncated command (redacted) in fullCommand
+    const watchExecAbort = new AbortController();
+    let capturedExecPerm = null;
+    const execWatch = (async () => {
+      for await (const snap of service.watchSession('sess-perm-1', watchExecAbort.signal)) {
+        if (!capturedExecPerm && snap.pendingPermissions.length > 0) {
+          capturedExecPerm = snap.pendingPermissions[0];
+          service.respondPermission({ requestId: capturedExecPerm.requestId, optionId: 'allow' });
+          watchExecAbort.abort();
+        }
+      }
+    })();
+    await service.runChatTurn({
+      sessionId: 'sess-perm-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[need-exec-perm-long]' }],
+    });
+    await execWatch;
+    assert.ok(capturedExecPerm);
+    assert.ok(capturedExecPerm.fullCommand.length > 350, 'fullCommand must NOT be truncated');
+    assert.ok(capturedExecPerm.fullCommand.includes('END_MARKER'));
+    assert.doesNotMatch(capturedExecPerm.fullCommand, /sk-secret1234567890/);
+    assert.match(capturedExecPerm.fullCommand, /\[REDACTED\]/);
+
+    // 3. Oversized diff marks diffTruncated: true
+    const watchDiffAbort = new AbortController();
+    let capturedDiffPerm = null;
+    const diffWatch = (async () => {
+      for await (const snap of service.watchSession('sess-perm-1', watchDiffAbort.signal)) {
+        if (!capturedDiffPerm && snap.pendingPermissions.length > 0) {
+          capturedDiffPerm = snap.pendingPermissions[0];
+          service.respondPermission({ requestId: capturedDiffPerm.requestId, optionId: 'allow' });
+          watchDiffAbort.abort();
+        }
+      }
+    })();
+    await service.runChatTurn({
+      sessionId: 'sess-perm-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[need-huge-diff-perm]' }],
+    });
+    await diffWatch;
+    assert.ok(capturedDiffPerm);
+    assert.equal(capturedDiffPerm.diffTruncated, true);
+    assert.equal(capturedDiffPerm.diff.newText.length, 8000);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Interactive permission rejection, invalid optionId, timeout cleanup, and session/resume fallback', async () => {
+  const service = createService({ autoApproveReadOnly: true });
+  try {
+    service.sessionMappings.set('sess-fallback', {
+      acpSessionId: 'missing-stale-id',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      modeId: 'default',
+      updatedAt: Date.now(),
+    });
+    const resFallback = await service.runChatTurn({
+      sessionId: 'sess-fallback',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: 'hello fallback' }],
+    });
+    assert.ok(resFallback.acpSessionId);
+    assert.notEqual(resFallback.acpSessionId, 'missing-stale-id');
+    assert.equal(resFallback.contextReset, true);
+    assert.equal(service.getSessionSnapshot('sess-fallback').contextReset, true);
+
+    const watchAbort = new AbortController();
+    let handled = false;
+    const watchTask = (async () => {
+      for await (const snap of service.watchSession('sess-fallback', watchAbort.signal)) {
+        if (!handled && snap.pendingPermissions.length > 0) {
+          handled = true;
+          const perm = snap.pendingPermissions[0];
+          const bad = service.respondPermission({ requestId: perm.requestId, optionId: 'bogus' });
+          assert.equal(bad.ok, false);
+          const deny = service.respondPermission({ requestId: perm.requestId, optionId: 'deny' });
+          assert.equal(deny.ok, true);
+          watchAbort.abort();
+        }
+      }
+    })();
+
+    let denyReply = '';
+    await service.runChatTurn({
+      sessionId: 'sess-fallback',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[need-edit-perm]' }],
+      onEvent: (ev) => {
+        if (ev.type === 'text') denyReply += ev.text;
+      },
+    });
+    await watchTask;
+    assert.match(denyReply, /Edit blocked/);
+    assert.equal(service.getSessionSnapshot('sess-fallback').lastTurn?.deniedCount, 1);
+
+    service.config.permissionTimeoutMs = 80;
+    let timeoutReply = '';
+    await service.runChatTurn({
+      sessionId: 'sess-fallback',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[need-edit-perm]' }],
+      onEvent: (ev) => {
+        if (ev.type === 'text') timeoutReply += ev.text;
+      },
+    });
+    assert.match(timeoutReply, /Edit blocked \(cancelled\)/);
+    assert.equal(service.getSessionSnapshot('sess-fallback').pendingPermissions.length, 0);
+    assert.equal(service.getSessionSnapshot('sess-fallback').lastTurn?.deniedCount, 1);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Same-session and same-worker mutual exclusion rejects concurrent turns cleanly', async () => {
+  const service = createService();
+  try {
+    const turn1 = service.runChatTurn({
+      sessionId: 'mutex-sess',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[slow-turn]' }],
+    });
+    await assert.rejects(
+      () =>
+        service.runChatTurn({
+          sessionId: 'mutex-sess',
+          cwd: process.cwd(),
+          modelId: 'gemini-4-neon-high',
+          prompt: [{ type: 'text', text: 'concurrent' }],
+        }),
+      (err) => err.code === 'ACP_TURN_IN_PROGRESS'
+    );
+    // Original turn is still active & finishes cleanly
+    assert.equal(service.activeChatTurns.has('mutex-sess'), true);
+    const res1 = await turn1;
+    assert.equal(res1.ok, true);
+    assert.equal(service.activeChatTurns.has('mutex-sess'), false);
+
+    // Same-worker mutual exclusion
+    const w1 = service.runDirectTurn({
+      workerKey: 'worker-mutex-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: '[slow-turn]',
+    });
+    const w2 = await service.runDirectTurn({
+      workerKey: 'worker-mutex-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: 'concurrent worker',
+    });
+    assert.equal(w2.ok, false);
+    assert.match(w2.error, /已有正在运行/);
+    const w1Res = await w1;
+    assert.equal(w1Res.ok, true);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Swarm runDirectTurn writes workerKey snapshot, emits fixed thinking activity, returns resumed flag, and reuses live mcpServers session', async () => {
+  const service = createService();
+  try {
+    const mcpServers = [
+      {
+        name: 'dsh_swarm_bridge',
+        command: process.execPath,
+        args: ['bridge.js'],
+        env: [{ name: 'SWARM_TOKEN_FILE', value: 'token.txt' }],
+      },
+    ];
+    const progressEvents = [];
+    const res1 = await service.runDirectTurn({
+      workerKey: 'reviewer-a1b2c3d4',
+      cwd: process.cwd(),
+      modelId: 'agy/opus',
+      mode: 'plan',
+      prompt: '[need-mcp-perm] [need-edit-perm]',
+      mcpServers,
+      autoApproveToolNames: (name) =>
+        typeof name === 'string' && name.startsWith('mcp_dsh_swarm_bridge_'),
+      onProgress: (p) => progressEvents.push(p),
+    });
+
+    assert.equal(res1.ok, true);
+    assert.equal(res1.status, 'completed');
+    assert.equal(res1.resumed, false);
+    assert.equal(res1.contextReset, false);
+    assert.ok(res1.acpSessionId);
+    assert.match(res1.text, /MCP posted\./);
+    assert.match(res1.text, /Edit blocked/);
+    assert.equal(res1.deniedActions.length, 1);
+    assert.equal(res1.deniedActions[0].name, 'write_file');
+
+    // Thinking progress MUST use fixed concise activity, never raw thinking text
+    const thinkingEvents = progressEvents.filter((p) => p.type === 'thinking');
+    assert.ok(thinkingEvents.length > 0);
+    for (const ev of thinkingEvents) {
+      assert.equal(ev.activity, 'Thinking...');
+    }
+
+    // Worker snapshot keyed by `workerKey` is populated for `dsh-resource://agy-acp/reviewer-a1b2c3d4`
+    const workerSnap = service.getSessionSnapshot('reviewer-a1b2c3d4');
+    assert.equal(workerSnap.active, true);
+    assert.equal(workerSnap.phase, 'completed');
+    assert.equal(workerSnap.acpSessionId, res1.acpSessionId);
+    assert.ok(workerSnap.tools.length >= 2);
+    assert.equal(workerSnap.usage.turns, 1);
+
+    // Turn 2 with identical cwd + mcpServers reuses live session directly (resumed: true, zero redundant resume RPC)
+    let resumeCalls = 0;
+    const origResume = service.client.resumeSession.bind(service.client);
+    service.client.resumeSession = async (args) => {
+      resumeCalls += 1;
+      return origResume(args);
+    };
+    const res2 = await service.runDirectTurn({
+      workerKey: 'reviewer-a1b2c3d4',
+      cwd: process.cwd(),
+      modelId: 'agy/opus',
+      mode: 'plan',
+      acpSessionId: res1.acpSessionId,
+      prompt: 'turn 2',
+      mcpServers,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.resumed, true);
+    assert.equal(res2.contextReset, false);
+    assert.equal(resumeCalls, 0);
+
+    // Turn 3 with missing sessionId falls back to new session with resumed: false & contextReset: true
+    const res3 = await service.runDirectTurn({
+      workerKey: 'reviewer-a1b2c3d4',
+      cwd: process.cwd(),
+      modelId: 'agy/opus',
+      mode: 'plan',
+      acpSessionId: 'missing-lost-session',
+      prompt: 'turn 3',
+      mcpServers,
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(res3.resumed, false);
+    assert.equal(res3.contextReset, true);
+    assert.equal(service.getSessionSnapshot('reviewer-a1b2c3d4').contextReset, true);
+
+    // stopWorker cancels active turn & closes session
+    const slowPromise = service.runDirectTurn({
+      workerKey: 'reviewer-a1b2c3d4',
+      cwd: process.cwd(),
+      modelId: 'claude-opus-5-5-high',
+      mode: 'plan',
+      acpSessionId: res3.acpSessionId,
+      prompt: '[slow-cancel]',
+      mcpServers,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await service.stopWorker('reviewer-a1b2c3d4', res3.acpSessionId);
+    const slowRes = await slowPromise;
+    assert.equal(slowRes.ok, false);
+    assert.equal(slowRes.status, 'cancelled');
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Persisted session mapping resumes across restart and LRU cap bounds inactive sessions', async () => {
+  const store = new Map();
+  const table = {
+    entries: () => store.entries(),
+    put: async (k, v) => {
+      store.set(k, v);
+    },
+  };
+
+  const service1 = createService({}, { maxCachedSessions: 3 });
+  let acpId1;
+  try {
+    await service1.attachMappingTable(table);
+    const res1 = await service1.runChatTurn({
+      sessionId: 'persist-sess',
+      cwd: 'O:\\AI\\repo',
+      modelId: 'gemini-4-hydrogen-low',
+      prompt: [{ type: 'text', text: 'first turn' }],
+    });
+    acpId1 = res1.acpSessionId;
+    assert.ok(acpId1);
+    assert.equal(store.get('persist-sess')?.acpSessionId, acpId1);
+
+    // Trigger LRU eviction on inactive snapshot records
+    for (let i = 0; i < 6; i += 1) {
+      service1._ensureSessionRecord(`lru-sess-${i}`);
+    }
+    assert.ok(service1.sessions.size <= 3);
+  } finally {
+    service1.dispose();
+  }
+
+  const service2 = createService();
+  try {
+    await service2.attachMappingTable(table);
+    let reply = '';
+    const res2 = await service2.runChatTurn({
+      sessionId: 'persist-sess',
+      cwd: 'O:\\AI\\repo',
+      modelId: 'gemini-4-hydrogen-low',
+      prompt: [{ type: 'text', text: '[echo-prompt] second turn' }],
+      onEvent: (ev) => {
+        if (ev.type === 'text') reply += ev.text;
+      },
+    });
+    assert.equal(res2.acpSessionId, acpId1);
+    assert.equal(res2.contextReset, false);
+    const echoed = JSON.parse(reply);
+    assert.equal(echoed.sessionId, acpId1);
+  } finally {
+    service2.dispose();
+  }
+});
+
+test('redactSensitiveText scrubs tokens, auth flags, URL passwords, and home paths', () => {
+  const raw =
+    'Authorization: Bearer ya29.secret_oauth_token_123456 --auth-file C:\\Users\\alice\\tok.json https://user:pass@example.com/a';
+  const clean = redactSensitiveText(raw, { maxChars: 500 });
+  assert.doesNotMatch(clean, /secret_oauth_token/);
+  assert.doesNotMatch(clean, /alice/);
+  assert.doesNotMatch(clean, /user:pass/);
+  assert.match(clean, /\[REDACTED\]/);
+});
+
+test('index.js apply() wires ctx.agyAcp, llm adapter, typert remote service, settings auto:false, and volatile config', async () => {
+  const provided = new Map();
+  const registeredAdapters = new Map();
+  const typertRegistrations = [];
+  let settingsAuto = null;
+  const listeners = new Map();
+  const disposers = [];
+
+  const volatileDefaultMode = {
+    val: 'default',
+    get() {
+      return this.val;
+    },
+  };
+
+  const fakeCtx = {
+    fiber: { id: 'fiber-1' },
+    llm: {
+      registerAdapter(providers, adapter) {
+        for (const p of providers) registeredAdapters.set(p, adapter);
+        return () => {
+          for (const p of providers) registeredAdapters.delete(p);
+        };
+      },
+    },
+    provide(key, value) {
+      provided.set(key, value);
+      return () => provided.delete(key);
+    },
+    get(key) {
+      return provided.get(key);
+    },
+    inject(deps, cb) {
+      if (deps.includes('settings')) {
+        cb({
+          settings: {
+            configure(opts) {
+              settingsAuto = opts.auto;
+            },
+          },
+          effect: (fn) => fn(),
+        });
+      }
+      if (deps.includes('typert')) {
+        cb({
+          typert: {
+            register(def) {
+              typertRegistrations.push(def);
+              return () => {};
+            },
+          },
+          effect: (fn) => fn(),
+        });
+      }
+    },
+    on(event, fn) {
+      const list = listeners.get(event) || [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') disposers.push(cleanup);
+    },
+  };
+
+  assert.equal(plugin.name, PLUGIN_ID);
+  assert.deepEqual(plugin.inject, ['llm']);
+
+  const { service, remoteService } = plugin.apply(fakeCtx, {
+    defaultMode: volatileDefaultMode,
+  });
+
+  try {
+    assert.equal(provided.get(SERVICE_NAME), service);
+    assert.ok(registeredAdapters.has(PROVIDER_ID));
+    assert.equal(settingsAuto, false);
+    assert.equal(typertRegistrations.length, 1);
+    assert.equal(typertRegistrations[0].package, TYPERT_SERVICE_NAME);
+    assert.deepEqual(
+      typertRegistrations[0].invocations.map((d) => d.method),
+      [...ACP_METHODS]
+    );
+
+    const snap = await remoteService.getSessionSnapshot({ sessionId: 'demo-1' });
+    assert.equal(snap.sessionId, 'demo-1');
+    assert.equal(snap.active, false);
+    assert.equal(snap.contextReset, false);
+
+    const modelsRes = await remoteService.listAcpModels({ probe: false });
+    assert.ok(modelsRes.models.length > 0);
+
+    volatileDefaultMode.val = 'plan';
+    for (const fn of listeners.get('loader/volatile-update') || []) fn();
+    assert.equal(service.config.defaultMode, 'plan');
+  } finally {
+    for (const cleanup of disposers) cleanup();
+  }
+});
+
+test('Astra P0-4/P0-5/P0-6/P0-7/P1-10: sandbox enforcement, plan hard-deny, no allow_always, tainted session, and non-end_turn failure', async () => {
+  const service = createService({ autoApproveReadOnly: true });
+  try {
+    // 1. Refuse mode='auto' under workspace-write or read-only
+    const badAuto = await service.runDirectTurn({
+      workerKey: 'sb-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'auto',
+      accessMode: 'workspace-write',
+      prompt: 'hi',
+    });
+    assert.equal(badAuto.ok, false);
+    assert.equal(badAuto.status, 'failed');
+    assert.match(badAuto.error, /workspace-write/);
+
+    // 2. workspace-write + accept-edits: allow in-root edit, deny out-of-root edit, deny execute
+    const wsRes = await service.runDirectTurn({
+      workerKey: 'sb-2',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'accept-edits',
+      accessMode: 'workspace-write',
+      allowedWriteRoots: [process.cwd()],
+      prompt: '[need-workspace-edits]',
+    });
+    assert.equal(wsRes.ok, true);
+    assert.equal(wsRes.text, 'inside=allow,outside=deny,exec=deny');
+    assert.equal(wsRes.deniedActions.length, 2);
+
+    // 2b. Explicit empty allowedWriteRoots: [] denies ALL writes (never falls back to cwd)
+    const emptyRootRes = await service.runDirectTurn({
+      workerKey: 'sb-2b',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'accept-edits',
+      accessMode: 'workspace-write',
+      allowedWriteRoots: [],
+      prompt: '[need-workspace-edits]',
+    });
+    assert.equal(emptyRootRes.ok, true);
+    assert.equal(emptyRootRes.text, 'inside=deny,outside=deny,exec=deny');
+    assert.equal(emptyRootRes.deniedActions.length, 3);
+
+    // 3. Exact autoApproveToolNames array does NOT match wildcard prefix
+    const wildRes = await service.runDirectTurn({
+      workerKey: 'sb-3',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      accessMode: 'read-only',
+      prompt: '[need-mcp-perm]',
+      autoApproveToolNames: ['mcp_dsh_swarm_bridge_*'],
+    });
+    assert.equal(wildRes.text, 'MCP denied.');
+    assert.equal(wildRes.deniedActions.length, 1);
+
+    // 4. Never auto-select allow_always in direct turn & hard-deny returns { outcome: 'cancelled' }
+    const alwaysRes = await service.runDirectTurn({
+      workerKey: 'sb-4',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'auto',
+      accessMode: 'full-access',
+      prompt: '[need-allow-always-only]',
+    });
+    assert.equal(alwaysRes.text, 'AlwaysOutcome=cancelled:');
+    assert.equal(alwaysRes.deniedActions.length, 1);
+
+    // 5. Non-end_turn stopReason in runDirectTurn maps to ok:false, status:'failed'
+    const truncRes = await service.runDirectTurn({
+      workerKey: 'sb-5',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: '[stop-max-tokens]',
+    });
+    assert.equal(truncRes.ok, false);
+    assert.equal(truncRes.status, 'failed');
+    assert.equal(truncRes.stopReason, 'max_tokens');
+
+    // 5b. Tainted direct turn returns tainted: true and acpSessionId: null
+    service.config.requestTimeoutMs = 120;
+    const taintedDirect = await service.runDirectTurn({
+      workerKey: 'sb-taint',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: '[slow-cancel]',
+    });
+    assert.equal(taintedDirect.ok, false);
+    assert.equal(taintedDirect.tainted, true);
+    assert.equal(taintedDirect.acpSessionId, null);
+    service.config.requestTimeoutMs = 10000;
+
+    // 6. Main chat plan mode HARD-DENIES non-read tool with cancelled outcome (no pending Allow card)
+    let planReply = '';
+    await service.runChatTurn({
+      sessionId: 'chat-plan-hard-deny',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      planMode: true,
+      prompt: [{ type: 'text', text: '[need-edit-perm]' }],
+      onEvent: (ev) => {
+        if (ev.type === 'text') planReply += ev.text;
+      },
+    });
+    assert.match(planReply, /Edit blocked \(cancelled\)/);
+    assert.equal(service.getSessionSnapshot('chat-plan-hard-deny').pendingPermissions.length, 0);
+    assert.equal(service.getSessionSnapshot('chat-plan-hard-deny').lastTurn?.deniedCount, 1);
+
+    // 7. Idle timeout taints ACP session -> next turn starts fresh with contextReset: true
+    const firstTurn = await service.runChatTurn({
+      sessionId: 'chat-taint',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: 'turn 1' }],
+    });
+    const taintedId = firstTurn.acpSessionId;
+    service.config.requestTimeoutMs = 120;
+    await assert.rejects(
+      () =>
+        service.runChatTurn({
+          sessionId: 'chat-taint',
+          cwd: process.cwd(),
+          modelId: 'gemini-4-neon-high',
+          prompt: [{ type: 'text', text: '[slow-cancel]' }],
+        }),
+      (err) => err.code === 'ACP_TIMEOUT'
+    );
+    assert.equal(service.taintedAcpSessions.has(taintedId), true);
+    service.config.requestTimeoutMs = 10000;
+    const afterTaint = await service.runChatTurn({
+      sessionId: 'chat-taint',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: 'fresh turn' }],
+    });
+    assert.notEqual(afterTaint.acpSessionId, taintedId);
+    assert.equal(afterTaint.contextReset, true);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('usage_update populates contextUsed/contextSize, accumulates totalTokens/cacheWrite/totalDurationMs, and normalizes /O:/ tool titles', async () => {
+  const service = createService();
+  try {
+    await service.runChatTurn({
+      sessionId: 'sess-stats-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[read-tool]' }],
+    });
+
+    const snap = service.getSessionSnapshot('sess-stats-1');
+    assert.equal(snap.usage.turns, 1);
+    assert.equal(snap.usage.totalInput, 2000);
+    assert.equal(snap.usage.cacheRead, 1500);
+    assert.equal(snap.usage.cacheWrite, 100);
+    assert.equal(snap.usage.totalOutput, 400);
+    assert.equal(snap.usage.thinking, 180);
+    assert.equal(snap.usage.totalTokens, 4000);
+    assert.equal(snap.usage.contextUsed, 4000);
+    assert.equal(snap.usage.contextSize, 1048576);
+    assert.ok(snap.usage.totalDurationMs >= 0);
+    assert.equal(snap.tools.length, 1);
+    assert.equal(snap.tools[0].title, 'File O:/AI/sample.txt');
+
+    // Direct worker turn also captures usage_update and extended usage fields
+    const direct = await service.runDirectTurn({
+      workerKey: 'worker-stats-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: '[read-tool]',
+    });
+    assert.equal(direct.ok, true);
+    const workerSnap = service.getSessionSnapshot('worker-stats-1');
+    assert.equal(workerSnap.usage.totalTokens, 4000);
+    assert.equal(workerSnap.usage.cacheWrite, 100);
+    assert.equal(workerSnap.usage.contextUsed, 4000);
+    assert.equal(workerSnap.usage.contextSize, 1048576);
+    assert.equal(workerSnap.tools[0].title, 'File O:/AI/sample.txt');
+  } finally {
+    service.dispose();
+  }
+});
+
+test('getAccountQuota parses official agy -p /usage JSON, filters epoch-0 reset, caches 5m, deduplicates, and preserves stale cache on error', async () => {
+  const realCliStdout =
+    'Some benign startup line\n' +
+    JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0.9784,
+                  reset_time: '2026-12-08T12:16:33Z',
+                },
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.9899,
+                  reset_time: '2026-12-01T22:16:33Z',
+                },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                {
+                  id: '3p-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0.1151,
+                  reset_time: '2026-12-03T08:09:48Z',
+                },
+                {
+                  id: '3p-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 1,
+                  reset_time: '1970-01-01T00:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+  // 1. Direct parser verification
+  const parsed = parseAgyUsageCliJson(realCliStdout, 1796140000000);
+  assert.equal(parsed.groups.length, 2);
+  // 5h sorted before weekly
+  assert.equal(parsed.groups[0].buckets[0].window, '5h');
+  assert.equal(parsed.groups[0].buckets[0].remainingPercent, 99);
+  assert.equal(parsed.groups[0].buckets[1].window, 'weekly');
+  assert.equal(parsed.groups[0].buckets[1].remainingPercent, 98);
+  // 1970 epoch-zero reset_time normalized to null
+  assert.equal(parsed.groups[1].buckets[0].window, '5h');
+  assert.equal(parsed.groups[1].buckets[0].resetTime, null);
+  assert.equal(parsed.groups[1].buckets[1].remainingPercent, 12);
+
+  // 2. Service cache, single-flight dedupe, force refresh & error fallback
+  let runnerCalls = 0;
+  let shouldFail = false;
+  const service = createService(
+    {},
+    {
+      quotaCacheTtlMs: 300000,
+      quotaRunner: async ({ args }) => {
+        assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json']);
+        runnerCalls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        if (shouldFail) throw new Error('CLI transient failure Bearer sk-secret999999999');
+        return realCliStdout;
+      },
+    }
+  );
+
+  try {
+    // Concurrent calls share single subprocess
+    const [r1, r2] = await Promise.all([service.getAccountQuota(), service.getAccountQuota()]);
+    assert.equal(runnerCalls, 1);
+    assert.equal(r1.quota.groups[1].buckets[1].remainingPercent, 12);
+    assert.equal(r2.quota.groups[0].buckets[0].remainingPercent, 99);
+
+    // Cached call does not spawn again
+    const r3 = await service.getAccountQuota();
+    assert.equal(runnerCalls, 1);
+    assert.equal(r3.cached, true);
+
+    // Forced refresh fails -> RPC preserves stale cached quota and redacts error
+    shouldFail = true;
+    const errRes = await service.getAccountQuotaRpc({ force: true });
+    assert.equal(runnerCalls, 2);
+    assert.ok(errRes.quota, 'stale quota must be preserved on refresh error');
+    assert.equal(errRes.cached, true);
+    assert.match(errRes.error, /\[REDACTED\]/);
+    assert.doesNotMatch(errRes.error, /sk-secret/);
+
+    // Changing agyExecutable invalidates cache
+    shouldFail = false;
+    service.applyConfig({ agyExecutable: process.execPath + '.alt' });
+    const r4 = await service.getAccountQuota();
+    assert.equal(runnerCalls, 3);
+    assert.equal(r4.cached, false);
+  } finally {
+    service.dispose();
+  }
+});
+
+/**
+ * 任务 2 回归（第二层证据）：Swarm 匹配器命中后，ACP 的 directTurn 权限决策是否真的放行。
+ *
+ * 这里的 `isSwarmBridgeToolName` 与 `dsh-agy-swarm/index.js` 的窄授权实现逐条对齐
+ * （精确服务名 `dsh_swarm_bridge` + 精确工具名 `read_board` / `post_message`），用于验证：
+ * 1. 命中 + 存在 `allow_once` → 返回 `{ outcome: 'selected', optionId: 'allow' }`；
+ * 2. 命中但只有 `allow_always` → 硬拒绝 `{ outcome: 'cancelled' }` 并记入 deniedActions；
+ * 3. 非白名单服务 → 即使有 `allow_once` 也拒绝并记入 deniedActions；
+ * 4. 带实例哈希后缀的服务名 → 同样拒绝（窄授权，禁止正则放宽）。
+ */
+test('任务 2：plan 模式下 call_mcp_tool(kind=execute) 的 predicate 放行与 fail-closed 拒绝', async () => {
+  // 优先复用 `dsh-agy-swarm/index.js` 导出的真实匹配器，避免两处权限实现漂移。
+  // 候选路径覆盖：隔离区平铺布局、回灌后 local-plugins/dsh-agy-acp → publish/dsh-agy-swarm、
+  // 以及 dsh-agy-swarm 与 dsh-agy-acp 同在 local-plugins 的布局；都不可用时退回下面的等价实现。
+  const SWARM_MATCHER_CANDIDATES = [
+    '../../dsh-agy-swarm/index.js',
+    '../../../publish/dsh-agy-swarm/index.js',
+    '../../../local-plugins/dsh-agy-swarm/index.js',
+  ];
+  const loadSharedMatcher = () => {
+    for (const relative of SWARM_MATCHER_CANDIDATES) {
+      try {
+        const shared = require(path.resolve(__dirname, relative));
+        if (typeof shared?.isSwarmBridgeToolName === 'function') return shared.isSwarmBridgeToolName;
+      } catch {
+        // 该候选路径不存在或不可加载，继续尝试下一个
+      }
+    }
+    return null;
+  };
+  const inlineMatcher = (name, toolCall) => {
+    if (typeof name !== 'string' || name === '') return false;
+    if (name === 'mcp_dsh_swarm_bridge_read_board' || name === 'mcp_dsh_swarm_bridge_post_message') return true;
+    if (name !== 'call_mcp_tool') return false;
+    if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return false;
+    const parse = (raw) => {
+      if (raw === undefined || raw === null) return null;
+      if (typeof raw === 'string') {
+        // 与 dsh-agy-swarm/index.js 保持一致：空串/纯空白是坏值，整次 fail-closed。
+        if (raw.trim() === '') return false;
+        try {
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : false;
+        } catch {
+          return false;
+        }
+      }
+      if (typeof raw !== 'object' || Array.isArray(raw)) return false;
+      return raw;
+    };
+    const pick = (payload, keys) => {
+      const out = [];
+      for (const key of keys) {
+        if (!Object.prototype.hasOwnProperty.call(payload, key)) continue;
+        const value = payload[key];
+        if (value === undefined) continue;
+        if (typeof value !== 'string' || value === '') return null;
+        out.push(value);
+      }
+      return out;
+    };
+    const servers = new Set();
+    const tools = new Set();
+    for (const raw of [toolCall.args, toolCall.rawInput]) {
+      const payload = parse(raw);
+      if (payload === false) return false;
+      if (payload === null) continue;
+      const serverValues = pick(payload, ['ServerName', 'serverName', 'server_name']);
+      if (serverValues === null) return false;
+      const toolValues = pick(payload, ['ToolName', 'toolName', 'tool_name']);
+      if (toolValues === null) return false;
+      for (const value of serverValues) servers.add(value);
+      for (const value of toolValues) tools.add(value);
+    }
+    if (servers.size !== 1 || tools.size !== 1) return false;
+    const [serverName] = servers;
+    const [toolName] = tools;
+    return serverName === 'dsh_swarm_bridge' && (toolName === 'read_board' || toolName === 'post_message');
+  };
+  const sharedMatcher = loadSharedMatcher();
+  const isSwarmBridgeToolName = sharedMatcher || inlineMatcher;
+
+  // 漂移哨兵：共享实现可用时，等价实现必须与它在关键样本上给出相同结论。
+  if (sharedMatcher) {
+    const samples = [
+      ['mcp_dsh_swarm_bridge_read_board', undefined],
+      ['mcp_dsh_swarm_bridge_2dcfb832_read_board', undefined],
+      ['call_mcp_tool', { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'dsh_swarm_bridge', ToolName: 'read_board' } }],
+      ['call_mcp_tool', { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'workspace_kb', ToolName: 'kb_search' } }],
+      ['call_mcp_tool', { name: 'call_mcp_tool', kind: 'execute', args: '   ' }],
+      [
+        'call_mcp_tool',
+        {
+          name: 'call_mcp_tool',
+          kind: 'execute',
+          args: '   ',
+          rawInput: JSON.stringify({ ServerName: 'dsh_swarm_bridge', ToolName: 'read_board' }),
+        },
+      ],
+      [
+        'call_mcp_tool',
+        {
+          name: 'call_mcp_tool',
+          kind: 'execute',
+          args: '',
+          rawInput: '{"ServerName":"dsh_swarm_bridge","ToolName":"read_board"}',
+        },
+      ],
+      ['call_mcp_tool', { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 42, ToolName: 'read_board' } }],
+    ];
+    for (const [sampleName, sampleCall] of samples) {
+      assert.equal(
+        inlineMatcher(sampleName, sampleCall),
+        sharedMatcher(sampleName, sampleCall),
+        '隔离区的等价实现与 dsh-agy-swarm 真实匹配器在样本上必须一致'
+      );
+    }
+  }
+
+  const service = createService();
+  const makeTurn = () => ({
+    workerKey: 'wrap-bridge-0',
+    deniedActions: [],
+    autoApproveToolNames: isSwarmBridgeToolName,
+    mode: 'plan',
+    accessMode: 'read-only',
+    resolvedWriteRoots: [],
+  });
+  const wrapCall = (serverName, toolName) => ({
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    args: {
+      Arguments: { since: 0 },
+      ServerName: serverName,
+      ToolName: toolName,
+    },
+    rawInput: JSON.stringify({ ServerName: serverName, ToolName: toolName }),
+  });
+  // 真实 AGY 对 MCP 工具给出的单次放行项；"always" 只存在于第二个夹具。
+  const SINGLE_ALLOW_OPTIONS = [
+    { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ];
+  const ALWAYS_ONLY_OPTIONS = [
+    { optionId: 'always', name: 'Always Allow', kind: 'allow_always' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ];
+
+  try {
+    // 1) 命中白名单 + 存在 allow_once：放行（绝不选 allow_always）
+    const allowTurn = makeTurn();
+    const allowed = service._decideDirectTurnPermission(
+      allowTurn,
+      'call_mcp_tool',
+      'execute',
+      wrapCall('dsh_swarm_bridge', 'read_board'),
+      SINGLE_ALLOW_OPTIONS
+    );
+    assert.deepEqual(allowed, { outcome: 'selected', optionId: 'allow' });
+    assert.equal(allowTurn.deniedActions.length, 0, '放行不得记入 deniedActions');
+
+    // 2) 命中白名单但只给 allow_always：Fail-Closed 硬拒绝并记入 deniedActions
+    const alwaysTurn = makeTurn();
+    const alwaysOnly = service._decideDirectTurnPermission(
+      alwaysTurn,
+      'call_mcp_tool',
+      'execute',
+      wrapCall('dsh_swarm_bridge', 'post_message'),
+      ALWAYS_ONLY_OPTIONS
+    );
+    assert.deepEqual(alwaysOnly, { outcome: 'cancelled' }, '缺失单次放行项时必须拒绝');
+    assert.equal(alwaysTurn.deniedActions.length, 1);
+    assert.equal(alwaysTurn.deniedActions[0].name, 'call_mcp_tool');
+
+    // 3) 非白名单服务：即使提供 allow_once 也必须拒绝并记入 deniedActions
+    const foreignTurn = makeTurn();
+    const foreign = service._decideDirectTurnPermission(
+      foreignTurn,
+      'call_mcp_tool',
+      'execute',
+      wrapCall('workspace_kb', 'kb_search'),
+      SINGLE_ALLOW_OPTIONS
+    );
+    assert.deepEqual(foreign, { outcome: 'cancelled' }, '非 dsh_swarm_bridge 的外部 MCP 一律拒绝');
+    assert.equal(foreignTurn.deniedActions.length, 1);
+    assert.equal(foreignTurn.deniedActions[0].name, 'call_mcp_tool');
+
+    // 4) 带实例哈希后缀的服务名同样拒绝（窄授权，禁止正则放宽）
+    const suffixTurn = makeTurn();
+    const suffix = service._decideDirectTurnPermission(
+      suffixTurn,
+      'call_mcp_tool',
+      'execute',
+      wrapCall('dsh_swarm_bridge_2dcfb832', 'read_board'),
+      SINGLE_ALLOW_OPTIONS
+    );
+    assert.deepEqual(suffix, { outcome: 'cancelled' }, '带后缀服务名不得被信任');
+    assert.equal(suffixTurn.deniedActions.length, 1);
+
+    // 5) 带实例哈希后缀的“直连名”同样不得放行
+    const suffixDirectTurn = makeTurn();
+    const suffixDirect = service._decideDirectTurnPermission(
+      suffixDirectTurn,
+      'mcp_dsh_swarm_bridge_2dcfb832_read_board',
+      'execute',
+      { name: 'mcp_dsh_swarm_bridge_2dcfb832_read_board', kind: 'execute' },
+      SINGLE_ALLOW_OPTIONS
+    );
+    assert.deepEqual(suffixDirect, { outcome: 'cancelled' }, '带后缀的直连名不得被信任');
+    assert.equal(suffixDirectTurn.deniedActions.length, 1);
+
+    // 6) 双源参数冲突（args 与 rawInput 服务名不一致）同样拒绝
+    const conflictTurn = makeTurn();
+    const conflictCall = {
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      args: { ServerName: 'dsh_swarm_bridge', ToolName: 'read_board' },
+      rawInput: JSON.stringify({ ServerName: 'workspace_kb', ToolName: 'read_board' }),
+    };
+    const conflict = service._decideDirectTurnPermission(
+      conflictTurn,
+      'call_mcp_tool',
+      'execute',
+      conflictCall,
+      SINGLE_ALLOW_OPTIONS
+    );
+    assert.deepEqual(conflict, { outcome: 'cancelled' }, '双源冲突必须 fail-closed');
+    assert.equal(conflictTurn.deniedActions.length, 1);
+
+    // 7) 直连名在 plan 下同样走 predicate 放行（对照夹具，证明确实走的是白名单通道）
+    const directTurn = makeTurn();
+    const directAllowed = service._decideDirectTurnPermission(
+      directTurn,
+      'mcp_dsh_swarm_bridge_post_message',
+      'execute',
+      { name: 'mcp_dsh_swarm_bridge_post_message', kind: 'execute' },
+      SINGLE_ALLOW_OPTIONS
+    );
+    assert.deepEqual(directAllowed, { outcome: 'selected', optionId: 'allow' });
+    assert.equal(directTurn.deniedActions.length, 0);
+  } finally {
+    service.dispose();
+  }
+});

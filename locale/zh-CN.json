@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "title": "Antigravity ACP",
+    "description": "官方 agy acp 完整运行时接入插件：在 DSH 主聊天中直接使用 Antigravity 模型与原生代理循环，提供交互式权限审批卡片、右侧栏实时工具调用与 Diff 轨迹面板、每轮工具摘要与 Swarm ACP 队友服务。"
+  },
+  "settings": {
+    "title": "Antigravity ACP",
+    "agyExecutable": "agy 可执行文件路径（留空自动查找 PATH 或本机默认安装路径）",
+    "defaultMode": "默认权限模式（default / accept-edits / auto / plan）",
+    "autoApproveReadOnly": "default 模式下自动放行只读工具调用",
+    "showToolProgressInReasoning": "在思考区附加紧凑单行工具执行进度",
+    "processPerSession": "每个会话使用独立 agy acp 进程（关闭则复享常驻进程）",
+    "customAgent": "自定义 Agent 名称（非空时传给 --agent）",
+    "permissionTimeoutMs": "权限审批等待超时（毫秒）",
+    "requestTimeoutMs": "无活动空闲超时（毫秒，等待审批期间暂停计时）"
+  }
+}

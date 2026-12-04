@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "title": "Antigravity ACP",
+    "description": "Official agy acp runtime integration for DSH: run Antigravity models with their native agent loop directly in DSH chat, featuring interactive permission approval cards, a live right-sidebar tool/diff timeline, per-turn summaries, and Swarm ACP worker support."
+  },
+  "settings": {
+    "title": "Antigravity ACP",
+    "agyExecutable": "Path to agy executable (leave blank to auto-detect from PATH or default install path)",
+    "defaultMode": "Default permission mode (default / accept-edits / auto / plan)",
+    "autoApproveReadOnly": "Auto-approve read-only tool calls in default mode",
+    "showToolProgressInReasoning": "Append compact one-line tool progress to reasoning stream",
+    "processPerSession": "Spawn a dedicated agy acp process per session (disable to reuse a shared daemon)",
+    "customAgent": "Custom agent name (passed via --agent when non-empty)",
+    "permissionTimeoutMs": "Permission approval wait timeout (ms)",
+    "requestTimeoutMs": "Inactivity idle timeout (ms; paused while awaiting permission approval)"
+  }
+}
