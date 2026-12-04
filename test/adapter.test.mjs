@@ -10,6 +10,7 @@ const {
   createAgyAcpAdapter,
   extractLatestUserPromptBlocks,
   resolveSessionHostContext,
+  readHostPlanMode,
   CONTEXT_RESET_NOTICE,
 } = require('../src/adapter.js');
 const { PROVIDER_ID } = require('../src/protocol.js');
@@ -594,6 +595,9 @@ test('Cordis 4 non-injected property guard: ctx.get() returning undefined never 
     get planMode() {
       throw new Error('cannot get property "planMode" without inject');
     },
+    get sessionProjections() {
+      throw new Error('cannot get property "sessionProjections" without inject');
+    },
     get agents() {
       throw new Error('cannot get property "agents" without inject');
     },
@@ -605,4 +609,250 @@ test('Cordis 4 non-injected property guard: ctx.get() returning undefined never 
   const resolved = resolveSessionHostContext(cordisLikeCtx, 'sess-real');
   assert.equal(resolved.cwd, 'O:\\AI');
   assert.equal(resolved.planMode, false);
+});
+
+test('readHostPlanMode falls back to sessionProjections when planMode is isolated (DSH desktop matrix)', async () => {
+  const sessionObj = { id: 'desktop-sess-1' };
+  const agentBase = { id: 'desktop-sess-1', session: sessionObj };
+
+  // 1. Direct planMode service still takes priority over sessionProjections
+  let projCalled = false;
+  const ctxBoth = {
+    get(name) {
+      if (name === 'planMode') return { get: () => ({ active: false, pending: false }) };
+      if (name === 'sessionProjections') {
+        return {
+          snapshot() {
+            projCalled = true;
+            return { asOfSeq: 1, values: { plan: { active: true, pending: false } } };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  assert.equal(readHostPlanMode(ctxBoth, agentBase), false);
+  assert.equal(projCalled, false, 'Must not query sessionProjections when planMode service is present');
+
+  // 2. agent.ctx.sessionProjections takes priority over host ctx.sessionProjections
+  const seenCalls = [];
+  const agentWithProj = {
+    ...agentBase,
+    ctx: {
+      get(name) {
+        if (name === 'sessionProjections') {
+          return {
+            snapshot(sess, keys) {
+              seenCalls.push({ src: 'agent.ctx', sess, keys });
+              return { asOfSeq: 10, values: { plan: { active: true, pending: false } } };
+            },
+          };
+        }
+        return undefined;
+      },
+    },
+  };
+  const hostCtxFallback = {
+    get(name) {
+      if (name === 'sessionProjections') {
+        return {
+          snapshot(sess, keys) {
+            seenCalls.push({ src: 'ctx', sess, keys });
+            return { asOfSeq: 10, values: { plan: { active: false, pending: false } } };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  assert.equal(readHostPlanMode(hostCtxFallback, agentWithProj), true);
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].src, 'agent.ctx');
+  assert.equal(seenCalls[0].sess, sessionObj);
+  assert.deepEqual(seenCalls[0].keys, ['plan']);
+
+  // 3. Full projection state matrix on host ctx (planMode isolated -> undefined)
+  const makeProjCtx = (snapshotFn) => ({
+    get(name) {
+      if (name === 'planMode') return undefined;
+      if (name === 'sessionProjections') return { snapshot: snapshotFn };
+      return undefined;
+    },
+  });
+
+  // Explicit non-plan
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx((sess, keys) => {
+        assert.equal(sess, sessionObj);
+        assert.deepEqual(keys, ['plan']);
+        return { asOfSeq: 1, values: { plan: { active: false, pending: false } } };
+      }),
+      agentBase
+    ),
+    false
+  );
+  // active: true
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => ({ asOfSeq: 2, values: { plan: { active: true, pending: false } } })),
+      agentBase
+    ),
+    true
+  );
+  // pending: true
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => ({ asOfSeq: 3, values: { plan: { active: false, pending: true } } })),
+      agentBase
+    ),
+    true
+  );
+  // active: true && pending: true
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => ({ asOfSeq: 4, values: { plan: { active: true, pending: true } } })),
+      agentBase
+    ),
+    true
+  );
+
+  // 4. Absent planMode + absent sessionProjections / unregistered 'plan' key / missing agent.session -> false
+  assert.equal(readHostPlanMode({ get: () => undefined }, agentBase), false);
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => ({ asOfSeq: 5, values: {} })),
+      agentBase
+    ),
+    false,
+    'Unregistered plan projection key (minimal preset) must return false'
+  );
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => ({ asOfSeq: 5, values: { plan: { active: true, pending: false } } })),
+      { id: 'no-session-agent' }
+    ),
+    false,
+    'Missing agent.session cannot invoke snapshot and stays compatible (false)'
+  );
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => ({ asOfSeq: 5, values: { plan: { active: true, pending: false } } })),
+      null
+    ),
+    false
+  );
+
+  // 5. Fail-closed on errors, corrupted snapshot shape, corrupted service, or dirty non-boolean values
+  assert.equal(
+    readHostPlanMode(
+      makeProjCtx(() => {
+        throw new Error('projection store failure');
+      }),
+      agentBase
+    ),
+    true
+  );
+  assert.equal(
+    readHostPlanMode(
+      {
+        get(name) {
+          if (name === 'sessionProjections') throw new Error('getter explosion');
+          return undefined;
+        },
+      },
+      agentBase
+    ),
+    true
+  );
+  assert.equal(
+    readHostPlanMode({ get: (n) => (n === 'sessionProjections' ? 'corrupted' : undefined) }, agentBase),
+    true
+  );
+  assert.equal(
+    readHostPlanMode({ get: (n) => (n === 'sessionProjections' ? {} : undefined) }, agentBase),
+    true
+  );
+
+  for (const badSnap of [
+    null,
+    undefined,
+    [],
+    {},
+    { asOfSeq: 6, values: null },
+    { asOfSeq: 6, values: [] },
+    { asOfSeq: 6, values: { plan: null } },
+    { asOfSeq: 6, values: { plan: undefined } },
+    { asOfSeq: 6, values: { plan: {} } },
+    { asOfSeq: 6, values: { plan: { active: undefined, pending: false } } },
+    { asOfSeq: 6, values: { plan: { active: 'false', pending: false } } },
+    { asOfSeq: 6, values: { plan: { active: 0, pending: false } } },
+    { asOfSeq: 6, values: { plan: { active: false, pending: 'no' } } },
+  ]) {
+    assert.equal(
+      readHostPlanMode(makeProjCtx(() => badSnap), agentBase),
+      true,
+      `Expected fail-closed true for bad snapshot: ${JSON.stringify(badSnap)}`
+    );
+  }
+
+  // 6. End-to-end AgyAcpAdapter.stream() verification with isolated planMode & host sessionProjections
+  const runDesktopStream = async (snapshotFn) => {
+    const service = new AgyAcpService({
+      config: { agyExecutable: process.execPath, defaultMode: 'auto' },
+      spawnArgs: [MOCK_SERVER],
+    });
+    const ctx = {
+      get(name) {
+        if (name === 'agents') return { get: (id) => (id === 'dsh-desktop-1' ? { id, session: { id } } : undefined) };
+        if (name === 'workingDirectory') return { get: () => 'O:\\AI\\desktop-demo' };
+        if (name === 'planMode') return undefined; // isolated in preset group
+        if (name === 'sessionProjections') return { snapshot: snapshotFn };
+        return undefined;
+      },
+    };
+    const adapter = createAgyAcpAdapter(ctx, service);
+    try {
+      const chunks = await collectChunks(
+        adapter.stream({
+          provider: PROVIDER_ID,
+          model: 'gemini-4-neon-high',
+          sessionId: 'dsh-desktop-1',
+          messages: [{ role: 'user', content: [{ type: 'text', text: '[echo-prompt] desktop plan check' }] }],
+        })
+      );
+      return JSON.parse(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''));
+    } finally {
+      service.dispose();
+    }
+  };
+
+  const activeEcho = await runDesktopStream(() => ({
+    asOfSeq: 11,
+    values: { plan: { active: true, pending: false } },
+  }));
+  assert.equal(activeEcho.modeId, 'plan');
+
+  const pendingEcho = await runDesktopStream(() => ({
+    asOfSeq: 12,
+    values: { plan: { active: false, pending: true } },
+  }));
+  assert.equal(pendingEcho.modeId, 'plan');
+
+  const inactiveEcho = await runDesktopStream(() => ({
+    asOfSeq: 13,
+    values: { plan: { active: false, pending: false } },
+  }));
+  assert.equal(inactiveEcho.modeId, 'auto');
+
+  const errorEcho = await runDesktopStream(() => {
+    throw new Error('snapshot crash');
+  });
+  assert.equal(errorEcho.modeId, 'plan');
+
+  const unregisteredEcho = await runDesktopStream(() => ({
+    asOfSeq: 14,
+    values: {},
+  }));
+  assert.equal(unregisteredEcho.modeId, 'auto');
 });

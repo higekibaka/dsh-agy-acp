@@ -148,7 +148,7 @@ class AcpClient {
         : MAX_STDOUT_LINE_BYTES;
     this.clientInfo = {
       name: options.clientName || 'dsh-agy-acp',
-      version: options.clientVersion || '0.2.0',
+      version: options.clientVersion || '0.2.1',
     };
     this.procEpoch = 0;
   }

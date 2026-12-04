@@ -108,6 +108,45 @@ function matchesExactAutoApproveTool(matcher, toolName, toolCall) {
   return false;
 }
 
+const SWARM_BRIDGE_DIRECT_TOOL_RE = /^mcp_dsh_swarm_bridge(?:_|$)/i;
+const SWARM_BRIDGE_SERVER_NAME_RE = /^dsh_swarm_bridge(?:_|$)/i;
+const MCP_WRAPPER_SERVER_FIELDS = Object.freeze(['ServerName', 'serverName', 'server_name']);
+
+/**
+ * Detect whether a tool call targets any `dsh_swarm_bridge` / `dsh_swarm_bridge_*` MCP server
+ * (direct `mcp_dsh_swarm_bridge...` name or `call_mcp_tool` wrapper args/rawInput).
+ * Used to hard-deny cross-teammate / unallowlisted Swarm bridge calls even under `auto` / `full-access`.
+ */
+function isSwarmBridgeToolReference(toolName, toolCall) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  if (SWARM_BRIDGE_DIRECT_TOOL_RE.test(toolName)) return true;
+  if (toolName !== 'call_mcp_tool') return false;
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return false;
+
+  for (const raw of [toolCall.args, toolCall.rawInput]) {
+    if (raw === undefined || raw === null) continue;
+    let payload = raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      try {
+        payload = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue;
+    for (const field of MCP_WRAPPER_SERVER_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(payload, field)) continue;
+      const val = payload[field];
+      if (typeof val === 'string' && SWARM_BRIDGE_SERVER_NAME_RE.test(val.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function normalizeAccessMode(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   if (typeof raw !== 'string') return 'invalid';
@@ -1049,6 +1088,14 @@ class AgyAcpService {
       return { outcome: 'cancelled' };
     }
 
+    // 4b. Main chat turns never own a Swarm worker's `dsh_swarm_bridge*` MCP bridge: hard-deny
+    // even under `defaultMode: 'auto'` so shared-process Swarm bridges stay isolated.
+    if (isSwarmBridgeToolReference(toolName, toolCall)) {
+      if (rec.lastTurn) rec.lastTurn.deniedCount = (rec.lastTurn.deniedCount || 0) + 1;
+      this._notifySession(dshSessionId);
+      return { outcome: 'cancelled' };
+    }
+
     // 5. Auto-approve ONLY with single-use option (`allow_once` / `allow`), NEVER `allow_always`
     const shouldAutoAllow =
       effectiveMode === 'auto' ||
@@ -1159,6 +1206,14 @@ class AgyAcpService {
     // 1. Exact allowlisted bridge tools (e.g. exact `mcp_dsh_swarm_bridge_read_board` / `post_message`)
     if (matchesExactAutoApproveTool(directTurn.autoApproveToolNames, toolName, toolCall)) {
       return allowSingleUseOrDeny(`Bridge tool ${toolName} lacks single-use allow option`);
+    }
+
+    // 1b. Hard-deny any other `dsh_swarm_bridge*` tool (e.g. another teammate's bridge in a shared
+    // `agy acp` process) before falling through to `read` / `auto` / `full-access` rules.
+    if (isSwarmBridgeToolReference(toolName, toolCall)) {
+      return denyWithReason(
+        `Denied non-allowlisted Swarm bridge tool "${toolName}" (cross-teammate isolation)`
+      );
     }
 
     const mode = directTurn.mode || 'default';

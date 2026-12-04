@@ -120,25 +120,22 @@ function safeGetService(target, name) {
 
 /**
  * Strict 3-state fail-closed Plan mode detection aligned with `dsh-agy-swarm`.
- * - Service absent (`null` / `undefined`): explicitly not in Plan (`false`)
- * - Service present & returns explicit `true` / `{ active|pending|selected|enabled: true }` / `{ mode: 'plan' }`: `true`
- * - Service present & returns explicit `false` / object with recognized non-plan state: `false`
- * - Service access throws, method throws, or returns unrecognized / null / undefined shape:
- *   **fail-closed `true`** (force `plan` mode).
+ * - Reads `planMode` service first (`agent?.ctx`, then `ctx`).
+ * - When `planMode` service is absent (`null` / `undefined`, e.g. DSH desktop
+ *   where `@deepseek-ai/dsh-plan-mode` runs inside an isolated preset group),
+ *   falls back to host-plane `sessionProjections.snapshot(agent.session, ['plan'])`
+ *   (checking `agent?.ctx`, then `ctx`).
+ * - Both `planMode` and `sessionProjections` absent (or `plan` key not registered
+ *   in `snapshot.values`, e.g. minimal preset / unit test mocks): explicitly not
+ *   in Plan (`false`).
+ * - Service or projection returns explicit `true` / `{ active|pending|selected|enabled: true }` /
+ *   `{ mode: 'plan' }`: `true`.
+ * - Service or projection returns explicit `false` / object with recognized non-plan state
+ *   (e.g. `{ active: false, pending: false }`): `false`.
+ * - Service access throws, method/`snapshot` throws, or returns unrecognized / null /
+ *   undefined / non-boolean dirty shape: **fail-closed `true`** (force `plan` mode).
  */
 function readHostPlanMode(ctx, agent) {
-  let svc;
-  try {
-    svc = safeGetService(agent?.ctx, 'planMode');
-    if (svc === undefined) {
-      svc = safeGetService(ctx, 'planMode');
-    }
-  } catch {
-    return true;
-  }
-  if (svc === null || svc === undefined) return false;
-  if (typeof svc !== 'object') return true;
-
   const KNOWN_NON_PLAN_MODES = new Set(['default', 'normal', 'off', 'inactive', 'auto', 'accept-edits']);
 
   const interpretState = (state) => {
@@ -167,21 +164,62 @@ function readHostPlanMode(ctx, agent) {
     return true;
   };
 
+  let svc;
   try {
-    if (typeof svc.get === 'function') {
-      return interpretState(svc.get(agent));
+    svc = safeGetService(agent?.ctx, 'planMode');
+    if (svc === undefined) {
+      svc = safeGetService(ctx, 'planMode');
     }
-    if (typeof svc.selectedActive === 'function' && agent?.session) {
-      return interpretState(svc.selectedActive(agent.session));
-    }
-    if (typeof svc.loggedActive === 'function' && agent?.session) {
-      return interpretState(svc.loggedActive(agent.session));
-    }
-    if (typeof svc.isActive === 'function' && agent?.session) {
-      return interpretState(svc.isActive(agent.session));
-    }
-    // Service exists but exposes no recognized API -> fail-closed
+  } catch {
     return true;
+  }
+
+  if (svc !== null && svc !== undefined) {
+    if (typeof svc !== 'object') return true;
+    try {
+      if (typeof svc.get === 'function') {
+        return interpretState(svc.get(agent));
+      }
+      if (typeof svc.selectedActive === 'function' && agent?.session) {
+        return interpretState(svc.selectedActive(agent.session));
+      }
+      if (typeof svc.loggedActive === 'function' && agent?.session) {
+        return interpretState(svc.loggedActive(agent.session));
+      }
+      if (typeof svc.isActive === 'function' && agent?.session) {
+        return interpretState(svc.isActive(agent.session));
+      }
+      // Service exists but exposes no recognized API -> fail-closed
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  // Fallback for DSH desktop where `planMode` is isolated inside an agent preset group
+  // while `@deepseek-ai/dsh-plan-mode` registers the `'plan'` projection on host-plane
+  // `sessionProjections`.
+  let projSvc;
+  try {
+    projSvc = safeGetService(agent?.ctx, 'sessionProjections');
+    if (projSvc === undefined) {
+      projSvc = safeGetService(ctx, 'sessionProjections');
+    }
+  } catch {
+    return true;
+  }
+  if (projSvc === null || projSvc === undefined) return false;
+  if (typeof projSvc !== 'object') return true;
+  if (!agent?.session) return false;
+  if (typeof projSvc.snapshot !== 'function') return true;
+
+  try {
+    const snap = projSvc.snapshot(agent.session, ['plan']);
+    if (!snap || typeof snap !== 'object' || Array.isArray(snap)) return true;
+    const values = snap.values;
+    if (!values || typeof values !== 'object' || Array.isArray(values)) return true;
+    if (!Object.hasOwn(values, 'plan')) return false;
+    return interpretState(values.plan);
   } catch {
     return true;
   }

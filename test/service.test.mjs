@@ -1121,3 +1121,354 @@ test('任务 2：plan 模式下 call_mcp_tool(kind=execute) 的 predicate 放行
     service.dispose();
   }
 });
+
+test('Swarm per-turn unique mcpServers[0].name + closure autoApproveToolNames: resumeSession refresh, newSession fallback, and cross-turn isolation', async () => {
+  const service = createService();
+  const makeServer = (serverName, authFile) => [
+    {
+      name: serverName,
+      command: process.execPath,
+      args: ['bridge.js', '--auth-file', authFile],
+      env: [{ name: 'DSH_SWARM_BRIDGE_AUTH_FILE', value: authFile }],
+    },
+  ];
+  const makeClosureMatcher = (expectedServerName) => (name, toolCall) => {
+    if (
+      name === `mcp_${expectedServerName}_read_board` ||
+      name === `mcp_${expectedServerName}_post_message`
+    ) {
+      return true;
+    }
+    if (name === 'call_mcp_tool' && toolCall && typeof toolCall === 'object') {
+      const args = toolCall.args;
+      if (
+        args &&
+        typeof args === 'object' &&
+        args.ServerName === expectedServerName &&
+        (args.ToolName === 'read_board' || args.ToolName === 'post_message')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const SINGLE_ALLOW_OPTIONS = [
+    { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ];
+
+  try {
+    // Turn 1: initial unique server name via newSession
+    const srv1 = 'dsh_swarm_bridge_1111aaaa';
+    const res1 = await service.runDirectTurn({
+      workerKey: 'worker-unique-bridge',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      accessMode: 'read-only',
+      prompt: '[echo-prompt] turn-1',
+      mcpServers: makeServer(srv1, 'auth-1.json'),
+      autoApproveToolNames: makeClosureMatcher(srv1),
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.resumed, false);
+    assert.equal(res1.contextReset, false);
+    const echo1 = JSON.parse(res1.text);
+    assert.equal(echo1.mcpServers[0].name, srv1);
+
+    // Turn 2: same acpSessionId with a NEW per-turn mcpServers[0].name must bypass fast-path
+    // and call resumeSession with the updated mcpServers list
+    const srv2 = 'dsh_swarm_bridge_2222bbbb';
+    const resumeInvocations = [];
+    const origResume = service.client.resumeSession.bind(service.client);
+    service.client.resumeSession = async (args) => {
+      resumeInvocations.push(args);
+      return origResume(args);
+    };
+
+    const res2 = await service.runDirectTurn({
+      workerKey: 'worker-unique-bridge',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      accessMode: 'read-only',
+      acpSessionId: res1.acpSessionId,
+      prompt: '[echo-prompt] turn-2',
+      mcpServers: makeServer(srv2, 'auth-2.json'),
+      autoApproveToolNames: makeClosureMatcher(srv2),
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.resumed, true);
+    assert.equal(res2.contextReset, false);
+    assert.equal(res2.acpSessionId, res1.acpSessionId);
+    assert.equal(resumeInvocations.length, 1);
+    assert.equal(resumeInvocations[0].sessionId, res1.acpSessionId);
+    assert.equal(resumeInvocations[0].mcpServers[0].name, srv2);
+    const echo2 = JSON.parse(res2.text);
+    assert.equal(echo2.mcpServers[0].name, srv2);
+
+    // Closure matcher cross-turn isolation via _decideDirectTurnPermission:
+    // allows current turn srv2 (direct & wrapped), denies previous turn srv1, denies forged suffix,
+    // and fails closed when closure throws.
+    const matcher2 = makeClosureMatcher(srv2);
+    const mkTurn = (matcher) => ({
+      workerKey: 'worker-unique-bridge',
+      deniedActions: [],
+      autoApproveToolNames: matcher,
+      mode: 'plan',
+      accessMode: 'read-only',
+      resolvedWriteRoots: [],
+    });
+
+    const allowDirect = mkTurn(matcher2);
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        allowDirect,
+        `mcp_${srv2}_post_message`,
+        'other',
+        { name: `mcp_${srv2}_post_message`, kind: 'other' },
+        SINGLE_ALLOW_OPTIONS
+      ),
+      { outcome: 'selected', optionId: 'allow' }
+    );
+    assert.equal(allowDirect.deniedActions.length, 0);
+
+    const allowWrapped = mkTurn(matcher2);
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        allowWrapped,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: srv2, ToolName: 'read_board' } },
+        SINGLE_ALLOW_OPTIONS
+      ),
+      { outcome: 'selected', optionId: 'allow' }
+    );
+    assert.equal(allowWrapped.deniedActions.length, 0);
+
+    const denyStale = mkTurn(matcher2);
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        denyStale,
+        `mcp_${srv1}_post_message`,
+        'other',
+        { name: `mcp_${srv1}_post_message`, kind: 'other' },
+        SINGLE_ALLOW_OPTIONS
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.equal(denyStale.deniedActions.length, 1);
+
+    const denyForged = mkTurn(matcher2);
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        denyForged,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: `${srv2}_deadbeef`, ToolName: 'post_message' } },
+        SINGLE_ALLOW_OPTIONS
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.equal(denyForged.deniedActions.length, 1);
+
+    const denyThrowing = mkTurn(() => {
+      throw new Error('matcher bug');
+    });
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        denyThrowing,
+        `mcp_${srv2}_post_message`,
+        'other',
+        { name: `mcp_${srv2}_post_message`, kind: 'other' },
+        SINGLE_ALLOW_OPTIONS
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.equal(denyThrowing.deniedActions.length, 1);
+
+    // Turn 3: if resumeSession fails when mcpServers[0].name changes, falls back cleanly
+    // to newSession with the new mcpServers and signals resumed:false, contextReset:true
+    const srv3 = 'dsh_swarm_bridge_3333cccc';
+    service.client.resumeSession = async () => {
+      throw new Error('simulated resume rejection');
+    };
+    const res3 = await service.runDirectTurn({
+      workerKey: 'worker-unique-bridge',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      accessMode: 'read-only',
+      acpSessionId: res2.acpSessionId,
+      prompt: '[echo-prompt] turn-3',
+      mcpServers: makeServer(srv3, 'auth-3.json'),
+      autoApproveToolNames: makeClosureMatcher(srv3),
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(res3.resumed, false);
+    assert.equal(res3.contextReset, true);
+    assert.notEqual(res3.acpSessionId, res2.acpSessionId);
+    const echo3 = JSON.parse(res3.text);
+    assert.equal(echo3.mcpServers[0].name, srv3);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Cross-teammate Swarm bridge isolation: hard-deny foreign dsh_swarm_bridge_* even under auto/full-access and main chat', async () => {
+  const service = new AgyAcpService({ config: { defaultMode: 'auto' } });
+  const SINGLE_ALLOW = [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }];
+  try {
+    const ownSrv = 'dsh_swarm_bridge_aaaa1111';
+    const peerSrv = 'dsh_swarm_bridge_bbbb2222';
+    const ownMatcher = (toolName, toolCall) => {
+      if (toolName === `mcp_${ownSrv}_read_board` || toolName === `mcp_${ownSrv}_post_message`) return true;
+      if (toolName === 'call_mcp_tool') {
+        const s = toolCall?.args?.ServerName ?? toolCall?.args?.serverName;
+        const t = toolCall?.args?.ToolName ?? toolCall?.args?.toolName;
+        return s === ownSrv && (t === 'read_board' || t === 'post_message');
+      }
+      return false;
+    };
+
+    const mkAutoTurn = () => ({
+      workerKey: 'auto-worker-1',
+      mode: 'auto',
+      accessMode: 'full-access',
+      cwd: process.cwd(),
+      resolvedWriteRoots: [process.cwd()],
+      autoApproveToolNames: ownMatcher,
+      deniedActions: [],
+    });
+
+    // 1. Own bridge (direct + wrapped) is allowed
+    const tOwn = mkAutoTurn();
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        tOwn,
+        `mcp_${ownSrv}_post_message`,
+        'other',
+        { name: `mcp_${ownSrv}_post_message`, kind: 'other' },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        tOwn,
+        'call_mcp_tool',
+        'other',
+        { name: 'call_mcp_tool', kind: 'other', args: { ServerName: ownSrv, ToolName: 'read_board' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.equal(tOwn.deniedActions.length, 0);
+
+    // 2. Peer/bare/case-variant Swarm bridge tools are hard-denied even under auto + full-access (and even with kind:'read')
+    const foreignCases = [
+      [`mcp_${peerSrv}_post_message`, 'other', { name: `mcp_${peerSrv}_post_message`, kind: 'other' }],
+      [`mcp_${peerSrv}_read_board`, 'read', { name: `mcp_${peerSrv}_read_board`, kind: 'read' }],
+      ['mcp_dsh_swarm_bridge_post_message', 'other', { name: 'mcp_dsh_swarm_bridge_post_message', kind: 'other' }],
+      [`MCP_${peerSrv}_post_message`, 'other', { name: `MCP_${peerSrv}_post_message`, kind: 'other' }],
+      ['call_mcp_tool', 'other', { name: 'call_mcp_tool', kind: 'other', args: { ServerName: peerSrv, ToolName: 'post_message' } }],
+      ['call_mcp_tool', 'read', { name: 'call_mcp_tool', kind: 'read', args: { serverName: 'dsh_swarm_bridge', toolName: 'read_board' } }],
+      [
+        'call_mcp_tool',
+        'other',
+        {
+          name: 'call_mcp_tool',
+          kind: 'other',
+          args: '{bad-json',
+          rawInput: JSON.stringify({ server_name: peerSrv, tool_name: 'post_message' }),
+        },
+      ],
+    ];
+    for (const [name, kind, call] of foreignCases) {
+      const turn = mkAutoTurn();
+      assert.deepEqual(
+        service._decideDirectTurnPermission(turn, name, kind, call, SINGLE_ALLOW),
+        { outcome: 'cancelled' },
+        `auto+full-access must hard-deny foreign bridge call: ${name}`
+      );
+      assert.equal(turn.deniedActions.length, 1);
+      assert.match(turn.deniedActions[0].reason, /cross-teammate isolation/i);
+    }
+
+    // 3. Normal non-bridge tools under auto+full-access still succeed (no false positive on query text)
+    const tNormal = mkAutoTurn();
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        tNormal,
+        'run_command',
+        'execute',
+        { name: 'run_command', kind: 'execute' },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      service._decideDirectTurnPermission(
+        tNormal,
+        'call_mcp_tool',
+        'other',
+        {
+          name: 'call_mcp_tool',
+          kind: 'other',
+          args: { ServerName: 'workspace-kb', ToolName: 'kb_search', Arguments: { query: 'dsh_swarm_bridge' } },
+        },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.equal(tNormal.deniedActions.length, 0);
+
+    // 4. Main chat turn under defaultMode:'auto' also hard-denies any dsh_swarm_bridge* tool
+    const mockClient = { procEpoch: 1 };
+    service.client = mockClient;
+    const chatSessionId = 'main-chat-1';
+    const acpId = 'acp-main-1';
+    const chatToken = Symbol('chat');
+    service.acpToDshSession.set(acpId, chatSessionId);
+    service.activeAcpSessionLeases.set(acpId, chatToken);
+    service.activeChatTurns.set(chatSessionId, {
+      acpSessionId: acpId,
+      turnToken: chatToken,
+      mode: 'auto',
+      abortController: new AbortController(),
+    });
+    const rec = service._ensureSessionRecord(chatSessionId);
+    rec.lastTurn = { deniedCount: 0 };
+
+    const mainDenyDirect = await service._handlePermissionRequest(
+      {
+        sessionId: acpId,
+        toolCall: { name: `mcp_${peerSrv}_post_message`, kind: 'other' },
+        options: SINGLE_ALLOW,
+      },
+      'req-1',
+      1,
+      mockClient
+    );
+    assert.deepEqual(mainDenyDirect, { outcome: 'cancelled' });
+
+    const mainDenyWrapped = await service._handlePermissionRequest(
+      {
+        sessionId: acpId,
+        toolCall: {
+          name: 'call_mcp_tool',
+          kind: 'read',
+          args: { ServerName: peerSrv, ToolName: 'read_board' },
+        },
+        options: SINGLE_ALLOW,
+      },
+      'req-2',
+      1,
+      mockClient
+    );
+    assert.deepEqual(mainDenyWrapped, { outcome: 'cancelled' });
+    assert.equal(rec.lastTurn.deniedCount, 2);
+  } finally {
+    service.dispose();
+  }
+});

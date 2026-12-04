@@ -1,5 +1,13 @@
 # 变更日志
 
+## [0.2.1] - 2026-12-04
+
+### 修复与安全加固 · 桌面端 Plan 模式投影读取与跨队友 Swarm 桥隔离
+
+- **修复 DSH 桌面端主会话 Plan 模式漏检**：`src/adapter.js` 的 `readHostPlanMode` 在 `planMode` 服务被 Agent Preset 的 `isolate: { planMode: true }` 隔离返回 `null`/`undefined` 时，回退读取宿主平面 `ctx.sessionProjections.snapshot(agent.session, ['plan']).values.plan`（支持 `{ active, pending }` 判定与异常/脏值 fail-closed，兼容未注册 `plan` 投影的极简宿主），补齐桌面端主会话开启 `/plan` 时的只读模式联动。
+- **加固共享 `agy acp` 进程下的跨队友 Swarm 桥隔离**：`src/service.js` 新增 `isSwarmBridgeToolReference`，在 `_decideDirectTurnPermission`（命中本轮 `autoApproveToolNames` 白名单之后）与主会话 `_handlePermissionRequest` 中，对所有未获本轮白名单授权但指向 `dsh_swarm_bridge` / `dsh_swarm_bridge_*`（直连名或 `call_mcp_tool` 包装参数）的调用一律硬拒绝（`{ outcome: 'cancelled' }`），彻底杜绝 `danger-full-access` + `auto` 模式或主会话 `defaultMode: "auto"` 下跨调同伴留言板桥。
+- **补齐回归测试**：在 `test/adapter.test.mjs` 与 `test/service.test.mjs` 新增桌面端 `sessionProjections` 回退矩阵、每轮唯一 `mcpServers[0].name` + 闭包白名单 `resumeSession` / `newSession` 联调与跨队友桥硬拒绝回归。
+
 ## [0.2.0] - 2026-12-04
 
 **破坏性变更：** 0.2.0 按 Google Antigravity 服务条款第 6 条从零重写，采用 Route A：启动未经修改的官方 `agy acp`，由它负责模型、工具和权限请求。npm 上的 0.1.x（0.1.0～0.1.3）使用 SQLite token ledger 和四层权限门禁，已不再维护。两套架构不兼容，不提供旧配置或数据迁移路径。
