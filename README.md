@@ -20,7 +20,7 @@ npm install dsh-agy-acp@0.2.0
   - `agent_thought_chunk` → DSH `reasoning-delta`（并可按配置附加单行 `[AGY Tool]` 进度摘要）
   - `agent_message_chunk` → DSH `text-delta`
   - `tool_call` / `tool_call_update` / `session/request_permission`（含编辑类 `diff` 与动态 `options[]`）→ 经 `dsh-agy-acp` Typert 实时流推送至主输入框上方审批 Dock 与右侧栏轨迹面板（`dsh-resource://agy-acp/<sessionId>`）
-  - 辅助调用（如 DSH 会话标题生成，带 `options.purpose`）自动走**一次性隔离 ACP 会话**并在结束后立即 `session/close`，绝不污染主会话上下文与工具时间线。
+  - 辅助调用（如 DSH 会话标题生成，带 `options.purpose`）**绝不启动 AGY 轮次**：仅 `/title` 类用途返回已缓存的 `session_info_update.title`，其余用途直接返回空 `stop`，绝不污染主会话上下文与工具时间线。
 - **断线无感续连**：持久化 DSH `sessionId ↔ acpSessionId` 映射；进程意外退出或重启后优先经 `session/resume`（零历史重放）恢复会话，必要时自动回退 `session/new`。
 
 ## Antigravity ToS 第 6 条合规边界
@@ -43,7 +43,7 @@ npm install dsh-agy-acp@0.2.0
 | `defaultMode` | `"default" \| "accept-edits" \| "auto" \| "plan"` | `"default"` | 主会话默认权限模式（DSH 开启 Plan 模式时自动切为 `plan`） |
 | `autoApproveReadOnly` | `boolean` | `true` | `default` 模式下自动放行 `kind === 'read'` 只读工具；编辑/执行类工具仍弹审批卡 |
 | `showToolProgressInReasoning` | `boolean` | `true` | 在主界面思考区（`reasoning-delta`）附带紧凑单行 `[AGY Tool]` 进度摘要 |
-| `processPerSession` | `boolean` | `false` | 是否启用 `--process-per-session` 强隔离（默认单进程多会话，新建会话仅 ~18ms） |
+| `processPerSession` | `boolean` | `false` | 是否启用 `--process-per-session` 强隔离（默认单进程多会话，新建会话仅约 18ms） |
 | `customAgent` | `string` | `""` | 非空时向 `agy acp` 传入 `--agent <name>` |
 | `permissionTimeoutMs` | `number` | `300000` | 交互式权限审批等待超时（ms），超时自动回 `cancelled` 防止挂起 |
 | `requestTimeoutMs` | `number` | `600000` | 单轮 ACP 活动空闲超时（ms；收到 `session/update` 自动续期，审批等待期间暂停）。若 AGY 需要执行超过 10 分钟且无输出的静默构建命令，可在设置页调高（最高 1 小时 / `3600000`） |

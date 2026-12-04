@@ -122,6 +122,11 @@ function normalizeFsPathForComparison(rawPath, baseCwd, { requireResolvableParen
   let clean = rawPath.trim();
   if (!clean) return '';
   if (/^\/[A-Za-z]:[\\/]/.test(clean)) clean = clean.slice(1);
+  // On POSIX, Windows drive-letter or UNC paths are never valid local paths under a POSIX workspace root.
+  // Fail closed instead of letting path.resolve() splice them into baseCwd (which would read as in-root).
+  if (process.platform !== 'win32' && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(clean)) {
+    return requireResolvableParent ? null : '';
+  }
   const resolved = path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(baseCwd || process.cwd(), clean);
   // Resolve symlinks on the deepest existing ancestor to defeat symlink escapes
   let probe = resolved;
@@ -144,6 +149,10 @@ function normalizeFsPathForComparison(rawPath, baseCwd, { requireResolvableParen
 }
 
 function isPathInsideRoot(targetPath, rootPath) {
+  // Fail closed on empty or non-absolute inputs: path.relative() would implicitly resolve
+  // them against process.cwd(), which can make an out-of-root path read as in-root.
+  if (!targetPath || !rootPath) return false;
+  if (!path.isAbsolute(targetPath) || !path.isAbsolute(rootPath)) return false;
   const normTarget = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
   const normRoot = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath;
   const rel = path.relative(normRoot, normTarget);
