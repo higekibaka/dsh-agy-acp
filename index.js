@@ -93,6 +93,16 @@ function makeFallbackConfigSchema() {
             path: ['requestTimeoutMs'],
           });
         }
+        if (
+          input.readOnlyMcpTools !== undefined &&
+          (!Array.isArray(input.readOnlyMcpTools) ||
+            input.readOnlyMcpTools.some((item) => typeof item !== 'string'))
+        ) {
+          issues.push({
+            message: 'readOnlyMcpTools must be an array of strings',
+            path: ['readOnlyMcpTools'],
+          });
+        }
         if (issues.length > 0) return { issues };
         return { value: normalizeAcpConfig(input) };
       },
@@ -108,7 +118,8 @@ function buildConfigSchema() {
     typeof z.string === 'function' &&
     typeof z.boolean === 'function' &&
     typeof z.number === 'function' &&
-    typeof z.union === 'function'
+    typeof z.union === 'function' &&
+    typeof z.array === 'function'
   ) {
     try {
       const modeUnion =
@@ -139,6 +150,7 @@ function buildConfigSchema() {
           .max(3600000)
           .default(ACP_CONFIG_DEFAULTS.requestTimeoutMs)
           .volatile(),
+        readOnlyMcpTools: z.array(z.string()).default([]).volatile(),
       });
     } catch {
       // Fall back to zero-dependency Standard Schema on version mismatch

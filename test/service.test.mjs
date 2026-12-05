@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const plugin = require('../index.js');
-const { AgyAcpService } = require('../src/service.js');
+const { AgyAcpService, matchesReadOnlyMcpAllowlist } = require('../src/service.js');
 const {
   ACP_METHODS,
   PLUGIN_ID,
@@ -14,6 +14,8 @@ const {
   SERVICE_NAME,
   TYPERT_SERVICE_NAME,
   extractFullCommand,
+  isReadOnlyToolKind,
+  normalizeReadOnlyMcpTools,
   normalizeUsageSummary,
   parseAgyUsageCliJson,
   redactSensitiveText,
@@ -1470,5 +1472,257 @@ test('Cross-teammate Swarm bridge isolation: hard-deny foreign dsh_swarm_bridge_
     assert.equal(rec.lastTurn.deniedCount, 2);
   } finally {
     service.dispose();
+  }
+});
+
+test('Read-only tool kinds (read/search/fetch) and exact readOnlyMcpTools allowlist (fail-closed by default)', async () => {
+  assert.equal(isReadOnlyToolKind('read'), true);
+  assert.equal(isReadOnlyToolKind('search'), true);
+  assert.equal(isReadOnlyToolKind('fetch'), true);
+  assert.equal(isReadOnlyToolKind('SEARCH'), true);
+  assert.equal(isReadOnlyToolKind('edit'), false);
+  assert.equal(isReadOnlyToolKind('delete'), false);
+  assert.equal(isReadOnlyToolKind('move'), false);
+  assert.equal(isReadOnlyToolKind('execute'), false);
+  assert.equal(isReadOnlyToolKind('other'), false);
+
+  // Normalization rejects wildcards, malformed strings, and dsh_swarm_bridge*
+  assert.deepEqual(
+    normalizeReadOnlyMcpTools([
+      ' workspace-kb_workspace-kb/kb_search ',
+      'workspace-kb_workspace-kb/kb_search',
+      'WORKSPACE-KB_WORKSPACE-KB/KB_SEARCH',
+      'workspace-kb_workspace-kb/*',
+      '*/kb_search',
+      'dsh_swarm_bridge/read_board',
+      'dsh_swarm_bridge_abc123/post_message',
+      'no-slash',
+      'a/b/c',
+      'bad server/tool',
+      'context7/query-docs',
+    ]),
+    ['workspace-kb_workspace-kb/kb_search', 'context7/query-docs']
+  );
+
+  // Default empty allowlist is 100% fail-closed for MCP tools
+  assert.equal(
+    matchesReadOnlyMcpAllowlist([], 'call_mcp_tool', {
+      args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' },
+    }),
+    false
+  );
+
+  const allowlist = ['workspace-kb_workspace-kb/kb_search', 'context7/query-docs'];
+  // Exact match via call_mcp_tool args / rawInput / snake_case
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' },
+    }),
+    true
+  );
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: '  ',
+      rawInput: JSON.stringify({ server_name: 'context7', tool_name: 'query-docs' }),
+    }),
+    true
+  );
+  // Direct flattened names
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_workspace-kb_kb_search', {}),
+    true
+  );
+  assert.equal(matchesReadOnlyMcpAllowlist(allowlist, 'context7/query-docs', {}), true);
+  // Unlisted tool on same server rejected
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect' },
+    }),
+    false
+  );
+  // Dual-source smuggling / conflicting alias fields rejected fail-closed
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' },
+      rawInput: JSON.stringify({ ServerName: 'evil', ToolName: 'run_shell' }),
+    }),
+    false
+  );
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: {
+        ServerName: 'workspace-kb_workspace-kb',
+        serverName: 'evil',
+        ToolName: 'kb_search',
+      },
+    }),
+    false
+  );
+
+  const SINGLE_ALLOW = [
+    { optionId: 'allow_once', name: 'Allow Once', kind: 'allow_once' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ];
+  const makeTurn = (overrides = {}) => ({
+    workerKey: 'ro-worker',
+    deniedActions: [],
+    autoApproveToolNames: null,
+    mode: 'plan',
+    accessMode: 'read-only',
+    resolvedWriteRoots: [],
+    ...overrides,
+  });
+
+  // 1) Default config: read/search/fetch pass in plan mode, but call_mcp_tool(execute) is denied
+  const defaultSvc = createService();
+  try {
+    const t = makeTurn();
+    assert.deepEqual(
+      defaultSvc._decideDirectTurnPermission(t, 'web_search', 'search', { name: 'web_search', kind: 'search' }, SINGLE_ALLOW),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      defaultSvc._decideDirectTurnPermission(t, 'web_fetch', 'fetch', { name: 'web_fetch', kind: 'fetch' }, SINGLE_ALLOW),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      defaultSvc._decideDirectTurnPermission(
+        t,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.equal(t.deniedActions.length, 1);
+  } finally {
+    defaultSvc.dispose();
+  }
+
+  // 2) Configured readOnlyMcpTools allows exact MCP in plan/read-only/workspace-write, blocks others & shell execute
+  const svc = createService({
+    autoApproveReadOnly: true,
+    readOnlyMcpTools: ['workspace-kb_workspace-kb/kb_search', 'dsh_swarm_bridge/read_board'],
+  });
+  try {
+    assert.deepEqual(svc.config.readOnlyMcpTools, ['workspace-kb_workspace-kb/kb_search']);
+
+    const planTurn = makeTurn({ mode: 'plan', accessMode: 'read-only' });
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        planTurn,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    // Unlisted tool still denied in plan mode
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        planTurn,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_sync' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'cancelled' }
+    );
+    // Normal shell execute still denied in workspace-write while allowlisted read-only MCP passes
+    const wsTurn = makeTurn({ mode: 'accept-edits', accessMode: 'workspace-write' });
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        wsTurn,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        wsTurn,
+        'run_command',
+        'execute',
+        { name: 'run_command', kind: 'execute', args: { command: 'rm -rf .' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'cancelled' }
+    );
+
+    // Main chat plan mode also allows search/fetch and allowlisted read-only MCP, still hard-denies shell execute & swarm bridge
+    const mockClient = { procEpoch: 7 };
+    svc.client = mockClient;
+    const chatSessionId = 'plan-chat-1';
+    const acpId = 'acp-plan-1';
+    const token = Symbol('plan');
+    svc.acpToDshSession.set(acpId, chatSessionId);
+    svc.activeAcpSessionLeases.set(acpId, token);
+    svc.activeChatTurns.set(chatSessionId, {
+      acpSessionId: acpId,
+      turnToken: token,
+      mode: 'plan',
+      abortController: new AbortController(),
+    });
+    const rec = svc._ensureSessionRecord(chatSessionId);
+    rec.lastTurn = { deniedCount: 0 };
+
+    assert.deepEqual(
+      await svc._handlePermissionRequest(
+        {
+          sessionId: acpId,
+          toolCall: {
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' },
+          },
+          options: SINGLE_ALLOW,
+        },
+        'req-ro-1',
+        7,
+        mockClient
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      await svc._handlePermissionRequest(
+        {
+          sessionId: acpId,
+          toolCall: { name: 'run_command', kind: 'execute', args: { command: 'echo hi' } },
+          options: SINGLE_ALLOW,
+        },
+        'req-ro-2',
+        7,
+        mockClient
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.equal(rec.lastTurn.deniedCount, 1);
+  } finally {
+    svc.dispose();
+  }
+
+  // 3) When autoApproveReadOnly is false, readOnlyMcpTools does not auto-approve in non-interactive plan turns
+  const strictSvc = createService({
+    autoApproveReadOnly: false,
+    readOnlyMcpTools: ['workspace-kb_workspace-kb/kb_search'],
+  });
+  try {
+    const t = makeTurn();
+    assert.deepEqual(
+      strictSvc._decideDirectTurnPermission(
+        t,
+        'call_mcp_tool',
+        'execute',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_search' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'cancelled' }
+    );
+  } finally {
+    strictSvc.dispose();
   }
 });

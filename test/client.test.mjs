@@ -959,7 +959,7 @@ test('6. Header Action pill visibility & TurnTail summary card behavior', async 
   await plugin.dispose();
 });
 
-test('7. Settings section: all 8 fields, readonly lock, invalid timeout, save failure & reset rollback', async () => {
+test('7. Settings section: all 9 fields, readonly lock, invalid timeout/MCP allowlist, save failure & reset rollback', async () => {
   const mini = createMiniReact();
   const { factoryExports } = loadClientModule(mini.React);
 
@@ -974,6 +974,7 @@ test('7. Settings section: all 8 fields, readonly lock, invalid timeout, save fa
       customAgent: 'coder',
       permissionTimeoutMs: 120000,
       requestTimeoutMs: 900000,
+      readOnlyMcpTools: ['context7/query-docs'],
     },
     onFormSet(key) {
       if (failKey && key === failKey) return false;
@@ -1056,12 +1057,33 @@ test('7. Settings section: all 8 fields, readonly lock, invalid timeout, save fa
   ]);
   assert.equal(mini.find((el) => el.props['data-role'] === 'notice').props.role, 'alert');
 
-  // Successful reset writes all 8 defaults
+  // Invalid readOnlyMcpTools (wildcard / dsh_swarm_bridge) rejected without writing
+  const beforeMcpWrites = env.formWrites.length;
+  const mcpArea = mini.find((el) => el.type === 'textarea' && el.props['data-field'] === 'readOnlyMcpTools');
+  assert.ok(mcpArea);
+  assert.equal(mcpArea.props.value, 'context7/query-docs');
+  mcpArea.props.onChange({ target: { value: 'context7/*' } });
+  const mcpSaveBtn = mini.find((el) => el.type === 'button' && el.props['data-save-field'] === 'readOnlyMcpTools');
+  await mcpSaveBtn.props.onClick();
+  assert.equal(env.formWrites.length, beforeMcpWrites, 'wildcard MCP allowlist must not write');
+  assert.equal(mini.find((el) => el.props['data-role'] === 'notice').props.role, 'alert');
+
+  // Valid readOnlyMcpTools saves normalized array
+  mini.find((el) => el.type === 'textarea' && el.props['data-field'] === 'readOnlyMcpTools').props.onChange({
+    target: { value: 'workspace-kb_workspace-kb/kb_search\ncontext7/query-docs' },
+  });
+  await mini.find((el) => el.type === 'button' && el.props['data-save-field'] === 'readOnlyMcpTools').props.onClick();
+  assert.deepEqual(env.formWrites.at(-1), [
+    'readOnlyMcpTools',
+    ['workspace-kb_workspace-kb/kb_search', 'context7/query-docs'],
+  ]);
+
+  // Successful reset writes all 9 defaults
   failKey = null;
   const beforeOkReset = env.formWrites.length;
   await mini.find((el) => el.type === 'button' && el.props['data-action'] === 'reset-defaults').props.onClick();
   const okResetWrites = env.formWrites.slice(beforeOkReset);
-  assert.equal(okResetWrites.length, 8);
+  assert.equal(okResetWrites.length, 9);
   assert.deepEqual(Object.fromEntries(okResetWrites), factoryExports.SETTINGS_DEFAULTS);
 
   // Probe ACP models button unwraps { ok: true, value } and renders model badges

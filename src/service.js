@@ -27,10 +27,12 @@ const {
   extractToolLocations,
   formatToolProgressLine,
   isPlainObject,
+  isReadOnlyToolKind,
   normalizeAccountQuota,
   normalizeAcpConfig,
   normalizeEmbeddedWindowsPaths,
   normalizeModelEntry,
+  normalizeReadOnlyMcpTools,
   normalizeSessionSnapshot,
   normalizeUsageSummary,
   parseAgyUsageCliJson,
@@ -111,6 +113,93 @@ function matchesExactAutoApproveTool(matcher, toolName, toolCall) {
 const SWARM_BRIDGE_DIRECT_TOOL_RE = /^mcp_dsh_swarm_bridge(?:_|$)/i;
 const SWARM_BRIDGE_SERVER_NAME_RE = /^dsh_swarm_bridge(?:_|$)/i;
 const MCP_WRAPPER_SERVER_FIELDS = Object.freeze(['ServerName', 'serverName', 'server_name']);
+const MCP_WRAPPER_TOOL_FIELDS = Object.freeze(['ToolName', 'toolName', 'tool_name']);
+
+function extractSingleStringFieldStrict(payload, fields) {
+  let found = null;
+  for (const field of fields) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) continue;
+    const val = payload[field];
+    if (typeof val !== 'string') return { ok: false, value: null };
+    const trimmed = val.trim();
+    if (!trimmed) return { ok: false, value: null };
+    if (found !== null && found.toLowerCase() !== trimmed.toLowerCase()) {
+      return { ok: false, value: null };
+    }
+    found = trimmed;
+  }
+  return { ok: true, value: found };
+}
+
+function parseMcpWrapperTarget(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return null;
+  let resolved = null;
+  for (const raw of [toolCall.args, toolCall.rawInput]) {
+    if (raw === undefined || raw === null) continue;
+    let payload = raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      try {
+        payload = JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const serverRes = extractSingleStringFieldStrict(payload, MCP_WRAPPER_SERVER_FIELDS);
+    const toolRes = extractSingleStringFieldStrict(payload, MCP_WRAPPER_TOOL_FIELDS);
+    if (!serverRes.ok || !toolRes.ok) return null;
+    if (serverRes.value && toolRes.value) {
+      const pair = {
+        serverLower: serverRes.value.toLowerCase(),
+        toolLower: toolRes.value.toLowerCase(),
+      };
+      if (
+        resolved &&
+        (resolved.serverLower !== pair.serverLower || resolved.toolLower !== pair.toolLower)
+      ) {
+        return null;
+      }
+      resolved = pair;
+    } else if (serverRes.value || toolRes.value) {
+      return null;
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Exact-match check for user-declared read-only MCP tools (`serverName/toolName`).
+ * Supports both Antigravity's `call_mcp_tool` wrapper (which reports `kind: 'execute'`)
+ * and direct flattened MCP tool names (`mcp_<server>_<tool>` / `<server>/<tool>`).
+ * Fail-closed on malformed/conflicting payloads and always rejects `dsh_swarm_bridge*`.
+ */
+function matchesReadOnlyMcpAllowlist(allowlist, toolName, toolCall) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  const entries = normalizeReadOnlyMcpTools(allowlist);
+  if (entries.length === 0) return false;
+  if (isSwarmBridgeToolReference(toolName, toolCall)) return false;
+
+  const lowerName = toolName.trim().toLowerCase();
+  if (lowerName === 'call_mcp_tool') {
+    const target = parseMcpWrapperTarget(toolCall);
+    if (!target) return false;
+    const canonical = `${target.serverLower}/${target.toolLower}`;
+    return entries.some((entry) => entry.toLowerCase() === canonical);
+  }
+
+  for (const entry of entries) {
+    const slashIdx = entry.indexOf('/');
+    if (slashIdx <= 0) continue;
+    const serverLower = entry.slice(0, slashIdx).toLowerCase();
+    const toolLower = entry.slice(slashIdx + 1).toLowerCase();
+    if (lowerName === `${serverLower}/${toolLower}` || lowerName === `mcp_${serverLower}_${toolLower}`) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Detect whether a tool call targets any `dsh_swarm_bridge` / `dsh_swarm_bridge_*` MCP server
@@ -1081,16 +1170,20 @@ class AgyAcpService {
     const effectiveMode = activeChat.mode || this.config.defaultMode;
     const rec = this._ensureSessionRecord(dshSessionId);
 
-    // 4. Plan mode hard-denies all non-read requests with `{ outcome: 'cancelled' }` (never presents Allow card)
-    if (effectiveMode === 'plan' && toolKind !== 'read') {
+    // 4. Main chat turns never own a Swarm worker's `dsh_swarm_bridge*` MCP bridge: hard-deny
+    // even under `defaultMode: 'auto'` or read-only rules so shared-process Swarm bridges stay isolated.
+    if (isSwarmBridgeToolReference(toolName, toolCall)) {
       if (rec.lastTurn) rec.lastTurn.deniedCount = (rec.lastTurn.deniedCount || 0) + 1;
       this._notifySession(dshSessionId);
       return { outcome: 'cancelled' };
     }
 
-    // 4b. Main chat turns never own a Swarm worker's `dsh_swarm_bridge*` MCP bridge: hard-deny
-    // even under `defaultMode: 'auto'` so shared-process Swarm bridges stay isolated.
-    if (isSwarmBridgeToolReference(toolName, toolCall)) {
+    const isAllowedReadOnly =
+      isReadOnlyToolKind(toolKind) ||
+      matchesReadOnlyMcpAllowlist(this.config.readOnlyMcpTools, toolName, toolCall);
+
+    // 4b. Plan mode hard-denies all non-read requests with `{ outcome: 'cancelled' }` (never presents Allow card)
+    if (effectiveMode === 'plan' && !isAllowedReadOnly) {
       if (rec.lastTurn) rec.lastTurn.deniedCount = (rec.lastTurn.deniedCount || 0) + 1;
       this._notifySession(dshSessionId);
       return { outcome: 'cancelled' };
@@ -1099,8 +1192,8 @@ class AgyAcpService {
     // 5. Auto-approve ONLY with single-use option (`allow_once` / `allow`), NEVER `allow_always`
     const shouldAutoAllow =
       effectiveMode === 'auto' ||
-      (effectiveMode === 'accept-edits' && (toolKind === 'read' || toolKind === 'edit')) ||
-      (this.config.autoApproveReadOnly && toolKind === 'read');
+      (effectiveMode === 'accept-edits' && (isAllowedReadOnly || toolKind === 'edit')) ||
+      (this.config.autoApproveReadOnly && isAllowedReadOnly);
     if (shouldAutoAllow) {
       const singleAllow = pickSingleUseAllowOption(options);
       if (singleAllow) {
@@ -1218,10 +1311,13 @@ class AgyAcpService {
 
     const mode = directTurn.mode || 'default';
     const accessMode = directTurn.accessMode; // 'read-only' | 'workspace-write' | 'full-access' | null
+    const isAllowedReadOnly =
+      isReadOnlyToolKind(toolKind) ||
+      matchesReadOnlyMcpAllowlist(this.config.readOnlyMcpTools, toolName, toolCall);
 
     // 2. Read-only parent sandbox or Plan mode: hard deny everything non-read
     if (accessMode === 'read-only' || mode === 'plan') {
-      if (toolKind === 'read' && this.config.autoApproveReadOnly !== false) {
+      if (isAllowedReadOnly && this.config.autoApproveReadOnly !== false) {
         return allowSingleUseOrDeny();
       }
       return denyWithReason(
@@ -1233,7 +1329,7 @@ class AgyAcpService {
 
     // 3. Workspace-write parent sandbox: allow read, deny execute, restrict edit strictly to allowedWriteRoots
     if (accessMode === 'workspace-write') {
-      if (toolKind === 'read' && this.config.autoApproveReadOnly !== false) {
+      if (isAllowedReadOnly && this.config.autoApproveReadOnly !== false) {
         return allowSingleUseOrDeny();
       }
       if (toolKind === 'execute') {
@@ -1274,10 +1370,10 @@ class AgyAcpService {
     if (mode === 'auto') {
       return allowSingleUseOrDeny();
     }
-    if (mode === 'accept-edits' && (toolKind === 'read' || toolKind === 'edit')) {
+    if (mode === 'accept-edits' && (isAllowedReadOnly || toolKind === 'edit')) {
       return allowSingleUseOrDeny();
     }
-    if (toolKind === 'read' && this.config.autoApproveReadOnly !== false) {
+    if (isAllowedReadOnly && this.config.autoApproveReadOnly !== false) {
       return allowSingleUseOrDeny();
     }
     return denyWithReason(`Non-interactive worker turn denied approval for ${toolName} (${toolKind})`);
@@ -2392,6 +2488,7 @@ module.exports = {
   AgyAcpService,
   extractAcpUsage,
   matchesExactAutoApproveTool,
+  matchesReadOnlyMcpAllowlist,
   pickSingleUseAllowOption,
   pickDenyOption,
   MAX_CACHED_SESSIONS,

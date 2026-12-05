@@ -23,6 +23,10 @@ const RESOURCE_PREFIX = 'dsh-resource://agy-acp/';
 const PANE_ID = 'dsh-agy-acp/pane';
 
 const ACP_MODES = Object.freeze(['default', 'accept-edits', 'auto', 'plan']);
+const READ_ONLY_TOOL_KINDS = Object.freeze(['read', 'search', 'fetch']);
+const MAX_READ_ONLY_MCP_TOOLS = 100;
+const READ_ONLY_MCP_ENTRY_RE = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
+const SWARM_BRIDGE_SERVER_PREFIX_RE = /^dsh_swarm_bridge(?:_|$)/i;
 const ACP_PHASES = Object.freeze([
   'idle',
   'starting',
@@ -58,6 +62,7 @@ const ACP_CONFIG_DEFAULTS = Object.freeze({
   customAgent: '',
   permissionTimeoutMs: 300000,
   requestTimeoutMs: 600000,
+  readOnlyMcpTools: Object.freeze([]),
 });
 
 const MODEL_ALIASES = Object.freeze(
@@ -233,6 +238,36 @@ function readConfigValue(raw) {
   return current;
 }
 
+function isReadOnlyToolKind(kind) {
+  return typeof kind === 'string' && READ_ONLY_TOOL_KINDS.includes(kind.trim().toLowerCase());
+}
+
+/**
+ * Normalize an explicit allowlist of read-only MCP tools (`serverName/toolName`).
+ * Rejects wildcards, malformed entries, and any `dsh_swarm_bridge*` server prefix
+ * to preserve strict cross-teammate isolation.
+ */
+function normalizeReadOnlyMcpTools(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || clean.length > 200) continue;
+    const match = READ_ONLY_MCP_ENTRY_RE.exec(clean);
+    if (!match) continue;
+    const serverName = match[1];
+    if (SWARM_BRIDGE_SERVER_PREFIX_RE.test(serverName)) continue;
+    const dedupeKey = clean.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(clean);
+    if (out.length >= MAX_READ_ONLY_MCP_TOOLS) break;
+  }
+  return out;
+}
+
 function normalizeAcpConfig(raw) {
   const input = typeof raw === 'function' ? raw() : raw;
   const src = input && typeof input === 'object' ? input : {};
@@ -265,6 +300,7 @@ function normalizeAcpConfig(raw) {
     Number.isFinite(reqMs) && reqMs >= 10000 && reqMs <= 3600000
       ? Math.round(reqMs)
       : ACP_CONFIG_DEFAULTS.requestTimeoutMs;
+  const readOnlyMcpTools = normalizeReadOnlyMcpTools(readConfigValue(src.readOnlyMcpTools));
 
   return {
     agyExecutable,
@@ -275,6 +311,7 @@ function normalizeAcpConfig(raw) {
     customAgent,
     permissionTimeoutMs,
     requestTimeoutMs,
+    readOnlyMcpTools,
   };
 }
 
@@ -1048,6 +1085,8 @@ module.exports = {
   RESOURCE_PREFIX,
   PANE_ID,
   ACP_MODES,
+  READ_ONLY_TOOL_KINDS,
+  MAX_READ_ONLY_MCP_TOOLS,
   ACP_PHASES,
   TOOL_STATUSES,
   MAX_TOOLS_PER_SESSION,
@@ -1065,6 +1104,8 @@ module.exports = {
   isValidSessionId,
   isValidRequestId,
   readConfigValue,
+  isReadOnlyToolKind,
+  normalizeReadOnlyMcpTools,
   normalizeAcpConfig,
   buildAcpResourceUri,
   parseAcpResourceUri,

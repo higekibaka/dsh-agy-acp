@@ -41,7 +41,8 @@ npm install dsh-agy-acp@0.2.0
 | --- | --- | --- | --- |
 | `agyExecutable` | `string` | `""` | 自定义 `agy` 可执行文件路径；留空自动查找 `%LOCALAPPDATA%\agy\bin\agy.EXE` 或 `PATH` |
 | `defaultMode` | `"default" \| "accept-edits" \| "auto" \| "plan"` | `"default"` | 主会话默认权限模式（DSH 开启 Plan 模式时自动切为 `plan`） |
-| `autoApproveReadOnly` | `boolean` | `true` | `default` 模式下自动放行 `kind === 'read'` 只读工具；编辑/执行类工具仍弹审批卡 |
+| `autoApproveReadOnly` | `boolean` | `true` | 自动放行只读工具（ACP `read` / `search` / `fetch` 及下方精确白名单内的只读 MCP 工具）；编辑、命令执行和其他工具仍按模式拦截或弹审批卡 |
+| `readOnlyMcpTools` | `string[]` | `[]` | 精确只读 MCP 工具白名单（`serverName/toolName`，默认空、严格 fail-closed、禁止通配符及 `dsh_swarm_bridge*`），用于让 `plan` / 只读沙盒下的只读 MCP 工具（经 `call_mcp_tool` 报 `execute` 时）安全放行 |
 | `showToolProgressInReasoning` | `boolean` | `true` | 在主界面思考区（`reasoning-delta`）附带紧凑单行 `[AGY Tool]` 进度摘要 |
 | `processPerSession` | `boolean` | `false` | 是否启用 `--process-per-session` 强隔离（默认单进程多会话，新建会话仅约 18ms） |
 | `customAgent` | `string` | `""` | 非空时向 `agy acp` 传入 `--agent <name>` |

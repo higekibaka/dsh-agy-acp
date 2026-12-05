@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-acp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "commonjs",
   "main": "index.js",
   "description": "Compliant Antigravity ACP (Route A) provider and subagent backend for DeepSeek Harness: spawns unmodified official `agy acp` over JSON-RPC stdio with live tool/diff timeline and interactive permission approvals.",

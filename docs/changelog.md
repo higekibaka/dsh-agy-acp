@@ -1,5 +1,14 @@
 # 变更日志
 
+## [0.2.2] - 2026-12-06
+
+### 兼容性与只读权限增强 · 纯只读工具类型与精确只读 MCP 白名单
+
+- **扩展纯只读 ACP 工具类型集合**：`src/protocol.js` 新增 `READ_ONLY_TOOL_KINDS`（`read` / `search` / `fetch`）与 `isReadOnlyToolKind`，主会话与 Swarm 后台非交互轮次在 `plan` / `read-only` / `workspace-write` 与 `autoApproveReadOnly` 下统一放行上述三类纯只读工具；`edit` / `delete` / `move` / `execute` / `other` 保持原有严格拦截。
+- **新增精确只读 MCP 白名单（`readOnlyMcpTools`，默认 `[]`，严格向后兼容）**：
+  - 支持用户显式声明 `serverName/toolName` 精确条目（拒绝通配符、非法格式及 `dsh_swarm_bridge*` 任何前缀；`args`/`rawInput` 双源或别名字段冲突一律 fail-closed），兼容 `call_mcp_tool`（上报 `kind: 'execute'` 时）与直连展平工具名（`mcp_<server>_<tool>` / `<server>/<tool>`），解决只读 `plan` / 沙盒队友调用只读 MCP 工具（如文档/知识库检索）被误拒的问题。
+  - 同步补充 Schemastery `.volatile()` 配置定义、桌面端插件详情页多行编辑与校验 UI（9 项设置完整重置回滚）、中英文 locale 文案、[README.md](../README.md) 配置说明及离线回归测试（`48/48 pass`）。
+
 ## [0.2.1] - 2026-12-04
 
 ### 修复与安全加固 · 桌面端 Plan 模式投影读取与跨队友 Swarm 桥隔离

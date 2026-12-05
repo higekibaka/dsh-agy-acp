@@ -80,7 +80,56 @@
     customAgent: '',
     permissionTimeoutMs: 300000,
     requestTimeoutMs: 600000,
+    readOnlyMcpTools: Object.freeze([]),
   });
+
+  const READ_ONLY_MCP_ENTRY_RE = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
+  const SWARM_BRIDGE_SERVER_PREFIX_RE = /^dsh_swarm_bridge(?:_|$)/i;
+  const MAX_READ_ONLY_MCP_TOOLS = 100;
+
+  function normalizeReadOnlyMcpToolsClient(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || clean.length > 200) continue;
+      const match = READ_ONLY_MCP_ENTRY_RE.exec(clean);
+      if (!match) continue;
+      if (SWARM_BRIDGE_SERVER_PREFIX_RE.test(match[1])) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= MAX_READ_ONLY_MCP_TOOLS) break;
+    }
+    return out;
+  }
+
+  function parseReadOnlyMcpToolsDraft(rawText) {
+    const tokens = String(rawText ?? '')
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const out = [];
+    const seen = new Set();
+    for (const token of tokens) {
+      const match = READ_ONLY_MCP_ENTRY_RE.exec(token);
+      if (!match || token.length > 200 || SWARM_BRIDGE_SERVER_PREFIX_RE.test(match[1])) {
+        return { ok: false, invalidToken: token, items: [] };
+      }
+      const key = token.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(token);
+      }
+      if (out.length > MAX_READ_ONLY_MCP_TOOLS) {
+        return { ok: false, invalidToken: token, items: [] };
+      }
+    }
+    return { ok: true, items: out };
+  }
 
   const PERMISSION_TIMEOUT_BOUNDS = Object.freeze({ min: 5000, max: 3600000 });
   const REQUEST_TIMEOUT_BOUNDS = Object.freeze({ min: 10000, max: 3600000 });
@@ -113,8 +162,12 @@
       mode_accept_edits: 'accept-edits（自动放行编辑）',
       mode_auto: 'auto（全自动放行）',
       mode_plan: 'plan（只读规划）',
-      autoApproveReadOnlyLabel: 'default 模式下自动放行只读工具',
-      autoApproveReadOnlyHint: '开启后，在 default 模式下遇到 kind === "read" 的读取类权限请求自动回 allow；编辑、命令执行和其他工具仍弹出交互审批卡。',
+      autoApproveReadOnlyLabel: 'default / plan 模式下自动放行只读工具',
+      autoApproveReadOnlyHint: '开启后，自动放行只读类（read / search / fetch）及下方精确白名单中的只读 MCP 工具；编辑、命令执行和其他工具仍按模式拦截或弹出审批卡。',
+      readOnlyMcpToolsLabel: '只读 MCP 工具精确白名单（readOnlyMcpTools）',
+      readOnlyMcpToolsPlaceholder: '每行一条 serverName/toolName，例如：\nworkspace-kb_workspace-kb/kb_search',
+      readOnlyMcpToolsHint: '默认空列表（严格 fail-closed）。仅填精确 serverName/toolName（不支持通配符，且禁止 dsh_swarm_bridge*），用于让 plan / 只读沙盒下的只读 MCP 工具不被 call_mcp_tool 拦截。',
+      readOnlyMcpToolsInvalid: '条目格式无效（须为精确 serverName/toolName，不含通配符且不可包含 dsh_swarm_bridge）：',
       showToolProgressLabel: '在思考区附加单行工具进度',
       showToolProgressHint: '开启后，会在主聊天思考流中附带紧凑单行工具进度（如 [AGY Tool] read_file: path (completed)），方便历史归档回看；完整参数与 Diff 始终在右侧栏查看。',
       isolationSectionTitle: '2. 进程模型、Agent 与超时',
@@ -168,8 +221,12 @@
       mode_accept_edits: 'accept-edits (auto-allow edits)',
       mode_auto: 'auto (allow all)',
       mode_plan: 'plan (read-only planning)',
-      autoApproveReadOnlyLabel: 'Auto-approve read-only tools in default mode',
-      autoApproveReadOnlyHint: 'When enabled in default mode, permission prompts with kind === "read" are approved automatically; edits, commands, and other tools still show the approval card.',
+      autoApproveReadOnlyLabel: 'Auto-approve read-only tools in default / plan mode',
+      autoApproveReadOnlyHint: 'When enabled, automatically approves read-only kinds (read / search / fetch) and exact MCP tools listed below; edits, shell commands, and other tools remain gated.',
+      readOnlyMcpToolsLabel: 'Read-only MCP tool allowlist (readOnlyMcpTools)',
+      readOnlyMcpToolsPlaceholder: 'One serverName/toolName per line, e.g.:\ncontext7/query-docs',
+      readOnlyMcpToolsHint: 'Empty by default (strict fail-closed). Exact serverName/toolName entries only (no wildcards; dsh_swarm_bridge* is always rejected), allowing read-only MCP tools invoked via call_mcp_tool in plan / read-only mode.',
+      readOnlyMcpToolsInvalid: 'Invalid entry (must be exact serverName/toolName, no wildcards or dsh_swarm_bridge): ',
       showToolProgressLabel: 'Show compact tool progress in reasoning',
       showToolProgressHint: 'Appends one-line tool progress markers to the reasoning stream for durable history; full arguments and diffs remain inspectable in the right sidebar.',
       isolationSectionTitle: '2. Process Model, Agent & Timeouts',
@@ -1245,8 +1302,9 @@
     '.dsh-agy-settings-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
     '.dsh-agy-settings-group{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center}',
     '.dsh-agy-settings-input-row{display:flex;gap:6px;align-items:center;width:100%}',
-    '.dsh-agy-settings input{flex:1;min-width:0;box-sizing:border-box;padding:6px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px}',
-    '.dsh-agy-settings input:disabled{opacity:.55;cursor:not-allowed}',
+    '.dsh-agy-settings input,.dsh-agy-settings textarea{flex:1;min-width:0;box-sizing:border-box;padding:6px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px}',
+    '.dsh-agy-settings textarea{min-height:60px;resize:vertical;font-family:var(--dsw-font-mono,ui-monospace,Consolas,monospace);line-height:1.45}',
+    '.dsh-agy-settings input:disabled,.dsh-agy-settings textarea:disabled{opacity:.55;cursor:not-allowed}',
     '.dsh-agy-settings-chip{appearance:none;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer;background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);transition:border-color .14s,background .14s}',
     '.dsh-agy-settings-chip:hover:not(:disabled){border-color:var(--dsw-alias-state-business-primary,#3b82f6);color:var(--dsw-alias-state-business-primary,#3b82f6)}',
     '.dsh-agy-settings-chip[aria-pressed="true"],.dsh-agy-settings-chip[aria-checked="true"]{border-color:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#3b82f6));background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#3b82f6) 14%,transparent);color:var(--dsw-alias-state-business-primary,#3b82f6);font-weight:600}',
@@ -1356,11 +1414,14 @@
       const requestTimeoutMs = Number.isSafeInteger(val.requestTimeoutMs) && val.requestTimeoutMs > 0
         ? val.requestTimeoutMs
         : SETTINGS_DEFAULTS.requestTimeoutMs;
+      const readOnlyMcpTools = normalizeReadOnlyMcpToolsClient(val.readOnlyMcpTools);
+      const readOnlyMcpKey = readOnlyMcpTools.join('\n');
 
       const [execDraft, setExecDraft] = useState(agyExecutable);
       const [agentDraft, setAgentDraft] = useState(customAgent);
       const [permTimeoutDraft, setPermTimeoutDraft] = useState(String(permissionTimeoutMs));
       const [reqTimeoutDraft, setReqTimeoutDraft] = useState(String(requestTimeoutMs));
+      const [readOnlyMcpDraft, setReadOnlyMcpDraft] = useState(readOnlyMcpKey);
       const [pending, setPending] = useState(false);
       const [notice, setNotice] = useState('');
       const [noticeError, setNoticeError] = useState(false);
@@ -1385,6 +1446,7 @@
       useEffect(() => { setAgentDraft(customAgent); }, [customAgent]);
       useEffect(() => { setPermTimeoutDraft(String(permissionTimeoutMs)); }, [permissionTimeoutMs]);
       useEffect(() => { setReqTimeoutDraft(String(requestTimeoutMs)); }, [requestTimeoutMs]);
+      useEffect(() => { setReadOnlyMcpDraft(readOnlyMcpKey); }, [readOnlyMcpKey]);
 
       const isReady = state && state.status === 'ready';
       const isReadonly = isReady && !state.writable;
@@ -1404,6 +1466,7 @@
             ? snapVal.requestTimeoutMs
             : SETTINGS_DEFAULTS.requestTimeoutMs
         ));
+        setReadOnlyMcpDraft(normalizeReadOnlyMcpToolsClient(snapVal.readOnlyMcpTools).join('\n'));
       };
 
       const saveSingleField = async (key, nextValue) => {
@@ -1453,6 +1516,16 @@
         return saveSingleField(key, parsed);
       };
 
+      const saveReadOnlyMcpTools = async () => {
+        const parsed = parseReadOnlyMcpToolsDraft(readOnlyMcpDraft);
+        if (!parsed.ok) {
+          setNotice(t('readOnlyMcpToolsInvalid') + parsed.invalidToken);
+          setNoticeError(true);
+          return false;
+        }
+        return saveSingleField('readOnlyMcpTools', parsed.items);
+      };
+
       const resetAll = async () => {
         if (!aliveRef.current || disabled || writingRef.current || !formWritable(form)) return false;
         writingRef.current = true;
@@ -1467,17 +1540,19 @@
         try {
           for (const [key, defaultVal] of entries) {
             const prevVal = key in snapVal ? snapVal[key] : defaultVal;
-            const ok = await form.set(key, defaultVal);
+            const nextVal = Array.isArray(defaultVal) ? [...defaultVal] : defaultVal;
+            const ok = await form.set(key, nextVal);
             if (ok !== true) {
               throw new Error('Failed to reset ' + key);
             }
-            applied.push([key, prevVal]);
+            applied.push([key, Array.isArray(prevVal) ? [...prevVal] : prevVal]);
           }
           if (aliveRef.current) {
             setExecDraft(SETTINGS_DEFAULTS.agyExecutable);
             setAgentDraft(SETTINGS_DEFAULTS.customAgent);
             setPermTimeoutDraft(String(SETTINGS_DEFAULTS.permissionTimeoutMs));
             setReqTimeoutDraft(String(SETTINGS_DEFAULTS.requestTimeoutMs));
+            setReadOnlyMcpDraft('');
             setNotice(t('saved'));
             setNoticeError(false);
           }
@@ -1555,7 +1630,8 @@
               ' · reasoningProgress=' + (showToolProgressInReasoning ? t('on') : t('off')) +
               ' · perSession=' + (processPerSession ? t('on') : t('off')) +
               ' · permTimeout=' + formatDurationMs(permissionTimeoutMs) +
-              ' · reqTimeout=' + formatDurationMs(requestTimeoutMs)
+              ' · reqTimeout=' + formatDurationMs(requestTimeoutMs) +
+              (readOnlyMcpTools.length > 0 ? ' · readOnlyMcp=' + readOnlyMcpTools.length : '')
             )
           : h('p', { className: 'dsh-agy-settings-summary', role: 'status' },
               state && state.status === 'loading' ? t('loading') : t('unavailable')),
@@ -1599,6 +1675,27 @@
             }, t(autoApproveReadOnly ? 'on' : 'off'))
           ),
           h('p', { className: 'dsh-agy-settings-hint' }, t('autoApproveReadOnlyHint')),
+
+          h('strong', { id: 'agy-acp-readonly-mcp-label' }, t('readOnlyMcpToolsLabel')),
+          h('div', { className: 'dsh-agy-settings-input-row' },
+            h('textarea', {
+              rows: 3,
+              'aria-labelledby': 'agy-acp-readonly-mcp-label',
+              'data-field': 'readOnlyMcpTools',
+              value: readOnlyMcpDraft,
+              placeholder: t('readOnlyMcpToolsPlaceholder'),
+              disabled,
+              onChange: (e) => setReadOnlyMcpDraft(e && e.target ? e.target.value : ''),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'dsh-agy-settings-chip',
+              'data-save-field': 'readOnlyMcpTools',
+              disabled,
+              onClick: saveReadOnlyMcpTools,
+            }, t('saveBtn'))
+          ),
+          h('p', { className: 'dsh-agy-settings-hint' }, t('readOnlyMcpToolsHint')),
 
           h('div', { className: 'dsh-agy-settings-row' },
             h('strong', { id: 'agy-acp-reasoning-label' }, t('showToolProgressLabel')),
