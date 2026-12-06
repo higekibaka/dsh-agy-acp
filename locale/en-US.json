@@ -9,7 +9,7 @@
     "defaultMode": "Default permission mode (default / accept-edits / auto / plan)",
     "autoApproveReadOnly": "Auto-approve read-only tool calls in default / plan mode (including read-only MCP allowlist)",
     "readOnlyMcpTools": "Exact read-only MCP tool allowlist (serverName/toolName; empty by default)",
-    "showToolProgressInReasoning": "Append compact one-line tool progress to reasoning stream",
+    "showToolProgressInReasoning": "Append compact one-line tool progress to reasoning stream (off by default; inspect tools in the turn tail card or right sidebar)",
     "processPerSession": "Spawn a dedicated agy acp process per session (disable to reuse a shared daemon)",
     "customAgent": "Custom agent name (passed via --agent when non-empty)",
     "permissionTimeoutMs": "Permission approval wait timeout (ms)",

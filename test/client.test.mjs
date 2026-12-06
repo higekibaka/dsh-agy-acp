@@ -969,7 +969,7 @@ test('7. Settings section: all 9 fields, readonly lock, invalid timeout/MCP allo
       agyExecutable: 'C:\\tools\\agy.exe',
       defaultMode: 'accept-edits',
       autoApproveReadOnly: false,
-      showToolProgressInReasoning: false,
+      showToolProgressInReasoning: true,
       processPerSession: true,
       customAgent: 'coder',
       permissionTimeoutMs: 120000,
@@ -1048,7 +1048,7 @@ test('7. Settings section: all 9 fields, readonly lock, invalid timeout/MCP allo
     ['agyExecutable', ''],
     ['defaultMode', 'default'],
     ['autoApproveReadOnly', true],
-    ['showToolProgressInReasoning', true],
+    ['showToolProgressInReasoning', false],
   ]);
   assert.deepEqual(resetWrites.slice(4), [
     ['autoApproveReadOnly', true],
@@ -1057,7 +1057,7 @@ test('7. Settings section: all 9 fields, readonly lock, invalid timeout/MCP allo
   ]);
   assert.equal(mini.find((el) => el.props['data-role'] === 'notice').props.role, 'alert');
 
-  // Invalid readOnlyMcpTools (wildcard / dsh_swarm_bridge) rejected without writing
+  // Invalid readOnlyMcpTools (wildcard / dsh_swarm_bridge / dsh_swarm_coord) rejected without writing
   const beforeMcpWrites = env.formWrites.length;
   const mcpArea = mini.find((el) => el.type === 'textarea' && el.props['data-field'] === 'readOnlyMcpTools');
   assert.ok(mcpArea);
@@ -1066,6 +1066,13 @@ test('7. Settings section: all 9 fields, readonly lock, invalid timeout/MCP allo
   const mcpSaveBtn = mini.find((el) => el.type === 'button' && el.props['data-save-field'] === 'readOnlyMcpTools');
   await mcpSaveBtn.props.onClick();
   assert.equal(env.formWrites.length, beforeMcpWrites, 'wildcard MCP allowlist must not write');
+  assert.equal(mini.find((el) => el.props['data-role'] === 'notice').props.role, 'alert');
+
+  mini.find((el) => el.type === 'textarea' && el.props['data-field'] === 'readOnlyMcpTools').props.onChange({
+    target: { value: 'dsh_swarm_coord_11aa22bb/swarm' },
+  });
+  await mini.find((el) => el.type === 'button' && el.props['data-save-field'] === 'readOnlyMcpTools').props.onClick();
+  assert.equal(env.formWrites.length, beforeMcpWrites, 'dsh_swarm_coord* MCP allowlist must not write');
   assert.equal(mini.find((el) => el.props['data-role'] === 'notice').props.role, 'alert');
 
   // Valid readOnlyMcpTools saves normalized array
@@ -1825,6 +1832,241 @@ test('15. Account quota strip in Sidebar & Settings (agy -p /usage) renders grou
     await fetchBtn.props.onClick();
     assert.ok(mini.textOf(mini.tree).includes('Claude / GPT'));
     assert.ok(mini.textOf(mini.tree).includes('12%'));
+  } finally {
+    mini.unmount();
+    await plugin.dispose();
+  }
+});
+
+test('16. AcpTurnTailCard expandable read-only tool details, historical vs latest isolation, redaction & zero-tool guard', async () => {
+  const mini = createMiniReact();
+  const { factoryExports } = loadClientModule(mini.React);
+
+  assert.equal(factoryExports.SETTINGS_DEFAULTS.showToolProgressInReasoning, false);
+
+  const env = createMockClientCtx();
+  const plugin = new factoryExports.AcpClientPlugin(env.ctx, { React: mini.React });
+  const Tail = plugin.components.AcpTurnTailCard;
+
+  const multiTurnSnap = makeSampleSnapshot({
+    running: false,
+    phase: 'completed',
+    pendingPermissions: [],
+    tools: [
+      {
+        toolCallId: 't1_read',
+        name: 'read_file',
+        title: 'File /O:/AI/README.md',
+        kind: 'read',
+        status: 'completed',
+        argsSummary: 'O:/AI/README.md',
+        outputSummary: 'ok',
+        locations: ['/O:/AI/README.md'],
+        startedAt: 1000,
+        updatedAt: 1120,
+        turnIndex: 1,
+      },
+      {
+        toolCallId: 't1_search',
+        name: 'grep_search',
+        title: 'Search turnTail',
+        kind: 'search',
+        status: 'completed',
+        argsSummary: 'turnTail',
+        outputSummary: '2 matches',
+        startedAt: 1150,
+        updatedAt: 1350,
+        turnIndex: 1,
+      },
+      {
+        toolCallId: 't2_edit',
+        name: 'write_file',
+        title: 'File /O:/AI/app.js',
+        kind: 'edit',
+        status: 'completed',
+        argsSummary: 'O:/AI/app.js',
+        outputSummary: 'written',
+        locations: ['/O:/AI/app.js'],
+        startedAt: 2000,
+        updatedAt: 2450,
+        turnIndex: 2,
+      },
+      {
+        toolCallId: 't2_exec_fail',
+        name: 'run_command',
+        title: 'Run npm test',
+        kind: 'execute',
+        status: 'failed',
+        argsSummary: 'npm test',
+        outputSummary: 'Command failed Bearer ya29.secret_token_999999 at C:\\Users\\alice\\repo (exit 1)',
+        startedAt: 2500,
+        updatedAt: 3700,
+        turnIndex: 2,
+      },
+    ],
+    lastTurn: {
+      turnIndex: 2,
+      startedAt: 1950,
+      completedAt: 4150,
+      durationMs: 2200,
+      status: 'completed',
+      toolCount: 2,
+      deniedCount: 1,
+      modelId: 'gemini-4-neon-high',
+      usage: {
+        inputTokens: 12000,
+        cacheReadTokens: 48000,
+        cacheWriteTokens: 0,
+        outputTokens: 660,
+        reasoningTokens: 200,
+        totalTokens: 60660,
+      },
+    },
+  });
+
+  try {
+    // 1. Latest turn (turn 2) starts collapsed as a compact capsule with toggle button
+    mini.render(Tail, {
+      sessionId: 'sess-acp-01',
+      turn: 2,
+      snapshotOverride: multiTurnSnap,
+    });
+    const tailEl = mini.find((el) => el.props['data-dsh-agy-turn-tail'] === '2');
+    assert.ok(tailEl);
+    assert.equal(tailEl.props['data-acp-turn-is-latest'], 'true');
+    assert.equal(tailEl.props['data-acp-tail-expanded'], 'false');
+    assert.equal(mini.find((el) => el.props['data-acp-turn-tools-list'] !== undefined), undefined);
+    const collapsedText = mini.textOf(tailEl);
+    assert.ok(collapsedText.includes('gemini-4-neon-high'));
+    assert.ok(collapsedText.includes('工具调用 2 次'));
+    assert.ok(collapsedText.includes('2.2s'));
+    assert.ok(collapsedText.includes('300 tok/s'));
+    assert.ok(collapsedText.includes('60.7k tok'));
+    assert.ok(collapsedText.includes('缓存 80%'));
+    assert.ok(collapsedText.includes('1 项被拒绝'));
+    assert.ok(collapsedText.includes('1 项失败'));
+
+    const toggleBtn = mini.find((el) => el.type === 'button' && el.props['data-acp-toggle-turn-tools'] === 'true');
+    assert.ok(toggleBtn);
+    assert.equal(toggleBtn.props['aria-expanded'], false);
+
+    // 2. Expand turn 2 -> renders ONLY turn 2 tools in order, with redacted error summary
+    toggleBtn.props.onClick();
+    const listEl = mini.find((el) => el.props['data-acp-turn-tools-list'] === '2');
+    assert.ok(listEl, 'expanded latest turn must render read-only tool details list');
+    const items = mini.findAll((el) => el.props['data-acp-tail-tool-id'] !== undefined);
+    assert.deepEqual(
+      items.map((el) => el.props['data-acp-tail-tool-id']),
+      ['t2_edit', 't2_exec_fail'],
+      'latest turn must list only turn 2 tools in exact order'
+    );
+    const editText = mini.textOf(items[0]);
+    assert.ok(editText.includes('已完成'));
+    assert.ok(editText.includes('编辑'));
+    assert.ok(editText.includes('write_file'));
+    assert.ok(editText.includes('File O:/AI/app.js'));
+    assert.ok(editText.includes('450ms'));
+
+    const failText = mini.textOf(items[1]);
+    assert.ok(failText.includes('失败'));
+    assert.ok(failText.includes('执行'));
+    assert.ok(failText.includes('run_command'));
+    assert.ok(failText.includes('1.2s'));
+    const errEl = mini.find((el) => el.props['data-acp-tail-tool-error'] === 't2_exec_fail');
+    assert.ok(errEl, 'failed tool must display redacted error summary');
+    const errText = mini.textOf(errEl);
+    assert.match(errText, /\[REDACTED\]/);
+    assert.doesNotMatch(errText, /secret_token_999999/);
+    assert.doesNotMatch(errText, /alice/);
+
+    // Clicking a tool item opens the right sidebar for full args & diff
+    const openItemBtn = mini.find((el) => el.type === 'button' && el.props['data-acp-tail-tool-open'] === 't2_edit');
+    assert.ok(openItemBtn);
+    openItemBtn.props.onClick();
+    assert.equal(env.sidebarOpens.length, 1);
+    assert.equal(env.sidebarOpens[0].address, 'dsh-resource://agy-acp/sess-acp-01');
+
+    // Collapse back hides the tool list
+    const collapseBtn = mini.find((el) => el.type === 'button' && el.props['data-acp-toggle-turn-tools'] === 'true');
+    assert.equal(collapseBtn.props['aria-expanded'], true);
+    collapseBtn.props.onClick();
+    assert.equal(mini.find((el) => el.props['data-acp-turn-tools-list'] !== undefined), undefined);
+
+    // 3. Historical turn (turn 1) starts independently collapsed, shows T1 badge, and expands ONLY turn 1 tools
+    mini.render(Tail, {
+      sessionId: 'sess-acp-01',
+      turn: 1,
+      snapshotOverride: multiTurnSnap,
+    });
+    const histTail = mini.find((el) => el.props['data-dsh-agy-turn-tail'] === '1');
+    assert.ok(histTail);
+    assert.equal(histTail.props['data-acp-turn-is-latest'], 'false');
+    assert.ok(mini.find((el) => el.props['data-acp-turn-history-badge'] === 'true'));
+    const histToggle = mini.find((el) => el.type === 'button' && el.props['data-acp-toggle-turn-tools'] === 'true');
+    assert.ok(histToggle);
+    histToggle.props.onClick();
+    const histItems = mini.findAll((el) => el.props['data-acp-tail-tool-id'] !== undefined);
+    assert.deepEqual(
+      histItems.map((el) => el.props['data-acp-tail-tool-id']),
+      ['t1_read', 't1_search'],
+      'historical turn must list only turn 1 tools in exact order'
+    );
+    assert.ok(mini.textOf(histItems[1]).includes('检索'));
+
+    // 4. Zero-tool latest turn renders compact capsule with NO expand toggle and NO tool list
+    const zeroToolSnap = makeSampleSnapshot({
+      running: false,
+      phase: 'completed',
+      pendingPermissions: [],
+      tools: [
+        {
+          toolCallId: 't1_old',
+          name: 'read_file',
+          title: 'Old turn tool',
+          kind: 'read',
+          status: 'completed',
+          startedAt: 1000,
+          updatedAt: 1100,
+          turnIndex: 1,
+        },
+      ],
+      lastTurn: {
+        turnIndex: 2,
+        startedAt: 3000,
+        completedAt: 3500,
+        durationMs: 500,
+        status: 'completed',
+        toolCount: 0,
+        deniedCount: 0,
+        modelId: 'gemini-4-neon-high',
+        usage: {
+          inputTokens: 500,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 100,
+          reasoningTokens: 0,
+          totalTokens: 600,
+        },
+      },
+    });
+    mini.render(Tail, {
+      sessionId: 'sess-acp-01',
+      turn: 2,
+      snapshotOverride: zeroToolSnap,
+    });
+    const zeroTail = mini.find((el) => el.props['data-dsh-agy-turn-tail'] === '2');
+    assert.ok(zeroTail);
+    assert.ok(mini.textOf(zeroTail).includes('工具调用 0 次'));
+    assert.equal(
+      mini.find((el) => el.type === 'button' && el.props['data-acp-toggle-turn-tools'] === 'true'),
+      undefined,
+      '0-tool turn must NOT render an expand button'
+    );
+    assert.equal(
+      mini.find((el) => el.props['data-acp-turn-tools-list'] !== undefined),
+      undefined,
+      '0-tool turn must NOT render an expanded tool list'
+    );
   } finally {
     mini.unmount();
     await plugin.dispose();

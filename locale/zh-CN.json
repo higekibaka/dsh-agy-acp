@@ -9,7 +9,7 @@
     "defaultMode": "默认权限模式（default / accept-edits / auto / plan）",
     "autoApproveReadOnly": "default / plan 模式下自动放行只读工具调用（含只读 MCP 白名单）",
     "readOnlyMcpTools": "只读 MCP 工具精确白名单（serverName/toolName，默认空）",
-    "showToolProgressInReasoning": "在思考区附加紧凑单行工具执行进度",
+    "showToolProgressInReasoning": "在思考区附加紧凑单行工具执行进度（默认关闭，工具明细可在轮尾卡片或右侧栏查看）",
     "processPerSession": "每个会话使用独立 agy acp 进程（关闭则复享常驻进程）",
     "customAgent": "自定义 Agent 名称（非空时传给 --agent）",
     "permissionTimeoutMs": "权限审批等待超时（毫秒）",

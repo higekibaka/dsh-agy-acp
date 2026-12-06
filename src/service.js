@@ -35,6 +35,7 @@ const {
   normalizeReadOnlyMcpTools,
   normalizeSessionSnapshot,
   normalizeUsageSummary,
+  normalizeHostUsageForContext,
   parseAgyUsageCliJson,
   redactSensitiveText,
   summarizeToolArgs,
@@ -1098,6 +1099,22 @@ class AgyAcpService {
     return rec;
   }
 
+  _allocateTurnIndex(rec) {
+    const maxToolTurn = Array.isArray(rec.tools)
+      ? rec.tools.reduce(
+          (max, item) =>
+            Number.isSafeInteger(item?.turnIndex) && item.turnIndex > max ? item.turnIndex : max,
+          0
+        )
+      : 0;
+    const prevAllocated = Number.isSafeInteger(rec._lastAllocatedTurn) ? rec._lastAllocatedTurn : 0;
+    const completedTurns = Number.isSafeInteger(rec.usage?.turns) ? rec.usage.turns : 0;
+    const lastTurnIdx = Number.isSafeInteger(rec.lastTurn?.turnIndex) ? rec.lastTurn.turnIndex : 0;
+    const nextTurn = Math.max(prevAllocated, completedTurns, lastTurnIdx, maxToolTurn) + 1;
+    rec._lastAllocatedTurn = nextTurn;
+    return nextTurn;
+  }
+
   getSessionSnapshot(sessionId) {
     if (typeof sessionId !== 'string' || !sessionId) {
       return createEmptySessionSnapshot('');
@@ -1750,6 +1767,7 @@ class AgyAcpService {
     let turnIndex = 0;
     const startedAt = Date.now();
     const turnToolIds = new Set();
+    let turnContextUsed = 0;
     let acpSessionId = null;
     let leasedAcpId = null;
     let unsubscribe = null;
@@ -1757,7 +1775,7 @@ class AgyAcpService {
 
     if (!isolated && sessionId) {
       rec = this._ensureSessionRecord(sessionId);
-      turnIndex = (rec.usage?.turns || 0) + 1;
+      turnIndex = this._allocateTurnIndex(rec);
       rec.active = true;
       rec.running = true;
       rec.contextReset = false;
@@ -1841,6 +1859,7 @@ class AgyAcpService {
           if (rec) {
             rec.acpSessionId = acpSessionId;
             rec.contextReset = contextReset;
+            if (contextReset) rec.usage.contextUsed = 0;
             this._notifySession(sessionId);
           }
           if (contextReset) {
@@ -1916,9 +1935,10 @@ class AgyAcpService {
           return;
         }
         if (kind === 'usage_update') {
+          const used = Number.isFinite(update.used) && update.used >= 0 ? Math.round(update.used) : 0;
+          const size = Number.isFinite(update.size) && update.size >= 0 ? Math.round(update.size) : 0;
+          if (used > 0) turnContextUsed = used;
           if (rec) {
-            const used = Number.isFinite(update.used) && update.used >= 0 ? Math.round(update.used) : 0;
-            const size = Number.isFinite(update.size) && update.size >= 0 ? Math.round(update.size) : 0;
             const changed =
               (used > 0 && rec.usage.contextUsed !== used) ||
               (size > 0 && rec.usage.contextSize !== size);
@@ -1954,7 +1974,8 @@ class AgyAcpService {
       const cancelled = stopReason === 'cancelled' || abortController.signal.aborted;
 
       if (usage) {
-        emit({ type: 'usage', usage });
+        const hostUsage = normalizeHostUsageForContext(usage, turnContextUsed);
+        emit({ type: 'usage', usage: hostUsage });
       }
 
       if (rec) {
@@ -2195,7 +2216,7 @@ class AgyAcpService {
     const startedAt = Date.now();
 
     const rec = this._ensureSessionRecord(effectiveWorkerKey);
-    const turnIndex = (rec.usage?.turns || 0) + 1;
+    const turnIndex = this._allocateTurnIndex(rec);
     rec.active = true;
     rec.running = true;
     rec.contextReset = false;
@@ -2314,6 +2335,7 @@ class AgyAcpService {
 
       rec.acpSessionId = acpSessionId;
       rec.contextReset = contextReset;
+      if (contextReset) rec.usage.contextUsed = 0;
       this._notifySession(effectiveWorkerKey);
 
       const synced = await this._syncModelAndMode(client, acpSessionId, {
@@ -2637,6 +2659,7 @@ class AgyAcpService {
 module.exports = {
   AgyAcpService,
   extractAcpUsage,
+  normalizeHostUsageForContext,
   matchesExactAutoApproveTool,
   matchesReadOnlyMcpAllowlist,
   pickSingleUseAllowOption,

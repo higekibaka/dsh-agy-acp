@@ -17,9 +17,10 @@ npm install dsh-agy-acp@0.2.0
 - **Provider 路由**：在 DSH 模型选择器暴露 `agy-acp/<model>`（例如 `agy-acp/gemini-4-neon-high`、`agy-acp/claude-opus-5-5-high`），动态同步 `agy acp` 的 `models.availableModels`。
 - **原生 Agent Loop**：用户输入（文本 / 图片）经 `AgyAcpAdapter` 发往官方 `agy acp` 的 `session/prompt`，由 AGY 自主完成思考、工具调用、编辑与最终回复。
 - **实时流式呈现与交互审批**：
-  - `agent_thought_chunk` → DSH `reasoning-delta`（并可按配置附加单行 `[AGY Tool]` 进度摘要）
+  - `agent_thought_chunk` → DSH `reasoning-delta`（默认保持思考区纯净，不再混入工具日志；可按需开启 `showToolProgressInReasoning` 附加单行 `[AGY Tool]` 进度摘要）
   - `agent_message_chunk` → DSH `text-delta`
-  - `tool_call` / `tool_call_update` / `session/request_permission`（含编辑类 `diff` 与动态 `options[]`）→ 经 `dsh-agy-acp` Typert 实时流推送至主输入框上方审批 Dock 与右侧栏轨迹面板（`dsh-resource://agy-acp/<sessionId>`）
+  - `tool_call` / `tool_call_update` / `session/request_permission`（含编辑类 `diff` 与动态 `options[]`）→ 经 `dsh-agy-acp` Typert 实时流推送至主输入框上方审批 Dock、每轮末尾可折叠只读工具明细卡片（`conversation.chat.turnTail`，收起态紧凑一行胶囊、有工具时可就地展开只读列表）与右侧栏轨迹面板（`dsh-resource://agy-acp/<sessionId>`）
+  - **上下文窗口占用归一**：多跳工具循环结束时，右侧栏 `usage` 与 `lastTurn.usage` 精确保留整轮真实累计计费消耗；上报给 DSH 宿主单条消息的 `type: 'usage'` 在已知本轮 `contextUsed` 且累计 prompt 输入大于 `contextUsed` 时，按原比例归一缩放 `inputTokens` / `cacheReadTokens` / `cacheWriteTokens` 使三者之和等于 `contextUsed`（`totalTokens` 同步自洽），避免 DSH 主输入框上下文进度条误判为 100% 满载。
   - 辅助调用（如 DSH 会话标题生成，带 `options.purpose`）**绝不启动 AGY 轮次**：仅 `/title` 类用途返回已缓存的 `session_info_update.title`，其余用途直接返回空 `stop`，绝不污染主会话上下文与工具时间线。
 - **断线无感续连**：持久化 DSH `sessionId ↔ acpSessionId` 映射；进程意外退出或重启后优先经 `session/resume`（零历史重放）恢复会话，必要时自动回退 `session/new`。
 
@@ -42,7 +43,7 @@ npm install dsh-agy-acp@0.2.0
 | `defaultMode` | `"default" \| "accept-edits" \| "auto" \| "plan"` | `"default"` | 主会话默认权限模式（DSH 开启 Plan 模式时自动切为 `plan`） |
 | `autoApproveReadOnly` | `boolean` | `true` | 自动放行只读工具（ACP `read` / `search` / `fetch` 及下方精确白名单内的只读 MCP 工具）；编辑、命令执行和其他工具仍按模式拦截或弹审批卡 |
 | `readOnlyMcpTools` | `string[]` | `[]` | 精确只读 MCP 工具白名单（`serverName/toolName`，默认空、严格 fail-closed、禁止通配符及 `dsh_swarm_bridge*`），用于让 `plan` / 只读沙盒下的只读 MCP 工具（经 `call_mcp_tool` 报 `execute` 时）安全放行 |
-| `showToolProgressInReasoning` | `boolean` | `true` | 在主界面思考区（`reasoning-delta`）附带紧凑单行 `[AGY Tool]` 进度摘要 |
+| `showToolProgressInReasoning` | `boolean` | `false` | 默认关闭以保持主界面思考区纯净；开启后在思考流（`reasoning-delta`）附带紧凑单行 `[AGY Tool]` 进度摘要 |
 | `processPerSession` | `boolean` | `false` | 是否启用 `--process-per-session` 强隔离（默认单进程多会话，新建会话仅约 18ms） |
 | `customAgent` | `string` | `""` | 非空时向 `agy acp` 传入 `--agent <name>` |
 | `permissionTimeoutMs` | `number` | `300000` | 交互式权限审批等待超时（ms），超时自动回 `cancelled` 防止挂起 |

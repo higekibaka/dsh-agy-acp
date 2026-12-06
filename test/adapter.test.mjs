@@ -292,11 +292,40 @@ test('resolveImageBlockToAcp NEVER reads local disk directly and enforces MIME +
   assert.equal(blocks[3].mimeType, 'image/webp');
 });
 
-test('AgyAcpAdapter never emits tool-call chunks and toggles tool progress inside reasoning-delta', async () => {
-  const { service, adapter } = createTestHarness({
-    config: { showToolProgressInReasoning: true },
-  });
+test('AgyAcpAdapter never emits tool-call chunks, defaults showToolProgressInReasoning to false, and allows opt-in toggle', async () => {
+  const { service, adapter } = createTestHarness();
   try {
+    // Default config keeps reasoning stream clean (showToolProgressInReasoning === false)
+    assert.equal(service.config.showToolProgressInReasoning, false);
+    const chunksDefault = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'dsh-sess-1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '[read-tool]' }] }],
+      })
+    );
+    assert.equal(
+      chunksDefault.some(
+        (c) =>
+          c.type === 'tool-call-delta' ||
+          (c.type === 'block-start' && c.blockType === 'tool-call') ||
+          (c.type === 'block-end' && c.block?.type === 'tool-call')
+      ),
+      false
+    );
+    const defaultReasoningText = chunksDefault
+      .filter((c) => c.type === 'reasoning-delta')
+      .map((c) => c.text)
+      .join('');
+    assert.doesNotMatch(defaultReasoningText, /\[AGY Tool\]/);
+    assert.equal(service.getSessionSnapshot('dsh-sess-1').tools.length, 1);
+
+    // Manually enabling showToolProgressInReasoning appends compact lines while still emitting zero tool-call chunks
+    service.applyConfig({
+      agyExecutable: process.execPath,
+      showToolProgressInReasoning: true,
+    });
     const chunksWithProgress = await collectChunks(
       adapter.stream({
         provider: PROVIDER_ID,
@@ -342,6 +371,94 @@ test('AgyAcpAdapter never emits tool-call chunks and toggles tool progress insid
       .map((c) => c.text)
       .join('');
     assert.doesNotMatch(reasoningText2, /\[AGY Tool\]/);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Multi-hop tool loop scales host usage prompt tokens to contextUsed while preserving true billing totals in sidebar snapshot', async () => {
+  const { service, adapter } = createTestHarness();
+  try {
+    const chunks = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'dsh-sess-1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '[multi-hop-usage]' }] }],
+      })
+    );
+
+    // Zero tool-call chunks and zero [AGY Tool] lines in reasoning by default
+    assert.equal(
+      chunks.some(
+        (c) =>
+          c.type === 'tool-call-delta' ||
+          (c.type === 'block-start' && c.blockType === 'tool-call')
+      ),
+      false
+    );
+    const reasoning = chunks
+      .filter((c) => c.type === 'reasoning-delta')
+      .map((c) => c.text)
+      .join('');
+    assert.doesNotMatch(reasoning, /\[AGY Tool\]/);
+
+    // Emitted host usage is normalized proportionally to contextUsed = 60,000
+    const usageChunk = chunks.find((c) => c.type === 'usage');
+    assert.ok(usageChunk);
+    assert.deepEqual(usageChunk.usage, {
+      inputTokens: 12000,
+      cacheReadTokens: 48000,
+      cacheWriteTokens: 0,
+      outputTokens: 5000,
+      reasoningTokens: 1200,
+      totalTokens: 65000,
+    });
+    assert.equal(
+      usageChunk.usage.inputTokens +
+        usageChunk.usage.cacheReadTokens +
+        usageChunk.usage.cacheWriteTokens,
+      60000
+    );
+
+    // Sidebar snapshot (`rec.usage` and `lastTurn.usage`) preserves full unscaled billing totals
+    const snap = service.getSessionSnapshot('dsh-sess-1');
+    assert.equal(snap.usage.contextUsed, 60000);
+    assert.equal(snap.usage.contextSize, 1048576);
+    assert.equal(snap.usage.totalInput, 220000);
+    assert.equal(snap.usage.cacheRead, 880000);
+    assert.equal(snap.usage.cacheWrite, 0);
+    assert.equal(snap.usage.totalOutput, 5000);
+    assert.equal(snap.usage.thinking, 1200);
+    assert.equal(snap.usage.totalTokens, 1105000);
+    assert.deepEqual(snap.lastTurn.usage, {
+      inputTokens: 220000,
+      cacheReadTokens: 880000,
+      cacheWriteTokens: 0,
+      outputTokens: 5000,
+      reasoningTokens: 1200,
+      totalTokens: 1105000,
+    });
+
+    // Subsequent turn WITHOUT usage_update must NOT reuse stale contextUsed from turn 1
+    const turn2Chunks = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'dsh-sess-1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '[echo-prompt] turn-2' }] }],
+      })
+    );
+    const turn2Usage = turn2Chunks.find((c) => c.type === 'usage');
+    assert.ok(turn2Usage);
+    assert.deepEqual(turn2Usage.usage, {
+      inputTokens: 1200,
+      cacheReadTokens: 800,
+      cacheWriteTokens: 0,
+      outputTokens: 150,
+      reasoningTokens: 40,
+      totalTokens: 2150,
+    });
   } finally {
     service.dispose();
   }

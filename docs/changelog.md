@@ -1,5 +1,15 @@
 # 变更日志
 
+## [0.2.4] - 2026-12-06
+
+### 优化与修复 · 思考与工具展示分家、轮尾可折叠只读工具卡片与上下文占用归一
+
+- **思考区默认保持纯净（严守 Antigravity ToS 第 6(b) 条，绝不向主聊天流 emit `tool-call` chunk）**：将 `showToolProgressInReasoning` 默认值由 `true` 调整为 `false`（`src/protocol.js`、`client.js`、设置页提示与 `locale/*.json` 同步更新，仍保留该热更新开关供用户按需手动开启）。
+- **升级轮尾摘要卡片（`conversation.chat.turnTail` · `AcpTurnTailCard`）**：收起态保持紧凑一行胶囊（含模型、工具数、耗时、速度、Token、缓存命中率、拒绝/失败徽章及「查看工具轨迹 →」）；当本轮存在工具调用时新增「展开/收起工具明细」按钮，展开后在主聊天流内渲染纯展示型只读工具明细列表（按顺序呈现状态徽章、工具类型/名称、规范化标题、耗时与脱敏错误摘要，点击单条或按钮均可直达右侧栏查看完整参数与 Diff）；清晰区分历史轮次（`T<n>` 标记）与最新轮次，0 工具轮次不渲染多余展开控件；前端只读白名单校验正则同步对齐后端 `dsh_swarm_(?:bridge|coord)` 前缀规则。
+- **修复多跳工具循环导致 DSH 主输入框误报上下文 100% 满载**：`src/protocol.js` 新增 `normalizeHostUsageForContext`（最大余数法按原比例精确归一缩放，零舍入漂移），`src/service.js` 在单轮 `runChatTurn` 跟踪本轮 `usage_update` 的 `turnContextUsed`：当本轮存在 `contextUsed > 0` 且整轮累计 prompt 输入（`inputTokens + cacheReadTokens + cacheWriteTokens`）大于 `contextUsed` 时，仅将发往 DSH 宿主的 `type: 'usage'` 按原比例归一使三者之和等于 `contextUsed`（`totalTokens` 同步自洽），单跳或无 `contextUsed` 轮次保持原值不变；右侧栏 `rec.usage` 与 `lastTurn.usage` 继续精确累计整轮真实计费消耗。
+- **加固轮次隔离与会话重置状态**：`src/service.js` 新增单调递增 `_allocateTurnIndex`，使异常/超时/取消轮次后重试不会发生 `turnIndex` 碰撞而把上一轮失败工具混入新成功轮卡片；`contextReset` 重建新 ACP 会话时同步清零陈旧 `rec.usage.contextUsed`。
+- **补充离线回归测试（54/54 全绿）**：在 `test/mock-acp-server.mjs`、`test/adapter.test.mjs`、`test/service.test.mjs` 与 `test/client.test.mjs` 补齐默认关闭思考区工具进度、多跳上下文归一且右侧栏保留真实账单、单调 `turnIndex` 与 `contextReset` 清零、`AcpTurnTailCard` 展开/收起/历史轮次隔离/错误脱敏/0 工具守卫及 `dsh_swarm_coord` 前端校验单测。
+
 ## [0.2.3] - 2026-12-06
 
 ### 新增 · 通用主会话每轮扩展槽与双向桥隔离

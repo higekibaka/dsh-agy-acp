@@ -66,6 +66,8 @@
 
   const TOOL_KIND_LABELS = Object.freeze({
     read: '读取',
+    search: '检索',
+    fetch: '抓取',
     edit: '编辑',
     execute: '执行',
     other: '工具',
@@ -75,7 +77,7 @@
     agyExecutable: '',
     defaultMode: 'default',
     autoApproveReadOnly: true,
-    showToolProgressInReasoning: true,
+    showToolProgressInReasoning: false,
     processPerSession: false,
     customAgent: '',
     permissionTimeoutMs: 300000,
@@ -84,7 +86,7 @@
   });
 
   const READ_ONLY_MCP_ENTRY_RE = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
-  const SWARM_BRIDGE_SERVER_PREFIX_RE = /^dsh_swarm_bridge(?:_|$)/i;
+  const SWARM_BRIDGE_SERVER_PREFIX_RE = /^dsh_swarm_(?:bridge|coord)(?:_|$)/i;
   const MAX_READ_ONLY_MCP_TOOLS = 100;
 
   function normalizeReadOnlyMcpToolsClient(raw) {
@@ -169,7 +171,7 @@
       readOnlyMcpToolsHint: '默认空列表（严格 fail-closed）。仅填精确 serverName/toolName（不支持通配符，且禁止 dsh_swarm_bridge*），用于让 plan / 只读沙盒下的只读 MCP 工具不被 call_mcp_tool 拦截。',
       readOnlyMcpToolsInvalid: '条目格式无效（须为精确 serverName/toolName，不含通配符且不可包含 dsh_swarm_bridge）：',
       showToolProgressLabel: '在思考区附加单行工具进度',
-      showToolProgressHint: '开启后，会在主聊天思考流中附带紧凑单行工具进度（如 [AGY Tool] read_file: path (completed)），方便历史归档回看；完整参数与 Diff 始终在右侧栏查看。',
+      showToolProgressHint: '默认关闭，保持主聊天思考区纯净；工具明细可在每轮末尾卡片内展开查看，完整参数与 Diff 始终在右侧栏查看。开启后会在思考流中附加紧凑单行工具进度（如 [AGY Tool] read_file: path (completed)）。',
       isolationSectionTitle: '2. 进程模型、Agent 与超时',
       processPerSessionLabel: '每会话独立 agy acp 进程（processPerSession）',
       processPerSessionHint: '默认关闭：常驻单进程复享冷启动，新开对话约 18ms；开启后每个会话隔离独立进程（新建约 2.5s），适合强崩溃或内存隔离场景。',
@@ -228,7 +230,7 @@
       readOnlyMcpToolsHint: 'Empty by default (strict fail-closed). Exact serverName/toolName entries only (no wildcards; dsh_swarm_bridge* is always rejected), allowing read-only MCP tools invoked via call_mcp_tool in plan / read-only mode.',
       readOnlyMcpToolsInvalid: 'Invalid entry (must be exact serverName/toolName, no wildcards or dsh_swarm_bridge): ',
       showToolProgressLabel: 'Show compact tool progress in reasoning',
-      showToolProgressHint: 'Appends one-line tool progress markers to the reasoning stream for durable history; full arguments and diffs remain inspectable in the right sidebar.',
+      showToolProgressHint: 'Off by default to keep the reasoning block clean; inspect per-turn tools inline from the turn summary card or open the right sidebar for full arguments and diffs. Enable to append one-line tool progress markers to the reasoning stream.',
       isolationSectionTitle: '2. Process Model, Agent & Timeouts',
       processPerSessionLabel: 'Dedicated agy acp process per session (processPerSession)',
       processPerSessionHint: 'Off by default: shares one warm daemon (~18ms per new session). Enable for strict per-session process isolation (~2.5s startup per session).',
@@ -340,6 +342,41 @@
     return text
       .replace(/(^|[\s"'(\[])file:\/\/\/([A-Za-z]:[\/\\])/g, '$1$2')
       .replace(/(^|[\s"'(\[])\/+([A-Za-z]:[\/\\])/g, '$1$2');
+  }
+
+  const CLIENT_BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi;
+  const CLIENT_PREFIX_TOKEN_RE =
+    /\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|ya29\.[A-Za-z0-9._-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g;
+  const CLIENT_CLI_FLAG_RE =
+    /(--(?:token|access-token|refresh-token|api-key|apikey|secret|password|auth-token|auth-file|cookie)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi;
+  const CLIENT_KV_SECRET_RE =
+    /(["']?(?:token|access_token|refresh_token|api_key|apiKey|secret|client_secret|password|authorization|cookie|auth_token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;})\]]+)/gi;
+  const CLIENT_URL_AUTH_RE = /([a-z][a-z0-9+.-]*:\/\/)([^\s/@:]+):([^\s/@]+)@/gi;
+  const CLIENT_WIN_USER_RE = /[A-Za-z]:\\Users\\[^\\\s"']+/g;
+  const CLIENT_WIN_USER_SLASH_RE = /[A-Za-z]:\/Users\/[^/\s"']+/g;
+  const CLIENT_MAC_USER_RE = /\/Users\/[^/\s"']+/g;
+  const CLIENT_LINUX_USER_RE = /\/home\/[^/\s"']+/g;
+
+  function redactDisplayText(input, maxChars) {
+    if (input === null || input === undefined) return '';
+    let text = typeof input === 'string' ? input : String(input);
+    text = text.replace(/[\r\n]+/g, ' ').trim();
+    if (!text) return '';
+    text = text
+      .replace(CLIENT_URL_AUTH_RE, '$1<redacted>@')
+      .replace(CLIENT_BEARER_RE, '$1 [REDACTED]')
+      .replace(CLIENT_PREFIX_TOKEN_RE, '[REDACTED]')
+      .replace(CLIENT_CLI_FLAG_RE, '$1[REDACTED]')
+      .replace(CLIENT_KV_SECRET_RE, '$1[REDACTED]')
+      .replace(CLIENT_WIN_USER_RE, '~')
+      .replace(CLIENT_WIN_USER_SLASH_RE, '~')
+      .replace(CLIENT_MAC_USER_RE, '~')
+      .replace(CLIENT_LINUX_USER_RE, '~');
+    const limit = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : 160;
+    if (text.length > limit) {
+      text = text.slice(0, limit - 1) + '…';
+    }
+    return text;
   }
 
   function acpAddress(sessionId) {
@@ -838,46 +875,53 @@
     const last = snapshot.lastTurn;
     const allTools = Array.isArray(snapshot.tools) ? snapshot.tools : [];
 
-    const countFailedToolsForTurn = (turnIdx) => {
+    const getToolsForTurn = (turnIdx) =>
+      allTools.filter((item) => item && item.turnIndex === turnIdx);
+
+    const countFailedTools = (list) => {
       let failed = 0;
-      for (const item of allTools) {
-        if (item && item.turnIndex === turnIdx && item.status === 'failed') failed += 1;
+      for (const item of list) {
+        if (item && item.status === 'failed') failed += 1;
       }
       return failed;
     };
 
     if (!hasTurnNum) {
       if (!last) return null;
+      const turnTools = last.toolCount > 0 ? getToolsForTurn(last.turnIndex) : [];
       return {
         turnIndex: last.turnIndex,
         toolCount: last.toolCount,
         deniedCount: last.deniedCount,
-        failedCount: countFailedToolsForTurn(last.turnIndex),
+        failedCount: countFailedTools(turnTools),
         durationMs: last.durationMs,
         status: last.status,
         modelId: last.modelId || snapshot.modelId || '',
         usage: last.usage || null,
+        tools: turnTools,
         isLatest: true,
       };
     }
 
     if (last && last.turnIndex === turn) {
+      const turnTools = last.toolCount > 0 ? getToolsForTurn(last.turnIndex) : [];
       return {
         turnIndex: last.turnIndex,
         toolCount: last.toolCount,
         deniedCount: last.deniedCount,
-        failedCount: countFailedToolsForTurn(last.turnIndex),
+        failedCount: countFailedTools(turnTools),
         durationMs: last.durationMs,
         status: last.status,
         modelId: last.modelId || snapshot.modelId || '',
         usage: last.usage || null,
+        tools: turnTools,
         isLatest: true,
       };
     }
 
     // Earlier turn: aggregate from retained tool records if any belong to this turn.
     // Permission denials are not inferred from generic tool failures.
-    const turnTools = allTools.filter((item) => item && item.turnIndex === turn);
+    const turnTools = getToolsForTurn(turn);
     if (turnTools.length === 0) return null;
 
     let minStart = Infinity;
@@ -898,6 +942,7 @@
       status: 'completed',
       modelId: snapshot.modelId || '',
       usage: null,
+      tools: turnTools,
       isLatest: false,
     };
   }
@@ -1290,8 +1335,22 @@
     '.dsh-agy-empty{padding:20px 12px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:12.5px}',
 
     // Turn tail summary card
-    '.dsh-agy-tail{margin:6px 0 2px;padding:6px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2,transparent);display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:11.5px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}',
+    '.dsh-agy-tail{margin:6px 0 2px;padding:6px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2,transparent);display:flex;flex-direction:column;gap:6px;font-size:11.5px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}',
+    '.dsh-agy-tail-row{display:flex;align-items:center;flex-wrap:wrap;gap:7px;width:100%}',
     '.dsh-agy-tail-brand{font-weight:600;color:var(--dsw-alias-label-primary)}',
+    '.dsh-agy-tail-actions{margin-left:auto;display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}',
+    '.dsh-agy-tail-tools{border-top:1px dashed var(--dsw-alias-border-l2);padding-top:6px;display:flex;flex-direction:column;gap:4px}',
+    '.dsh-agy-tail-tool-row{display:block}',
+    '.dsh-agy-tail-tool-btn{width:100%;box-sizing:border-box;text-align:left;appearance:none;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-l2));border-radius:6px;background:var(--dsw-alias-bg-layer-1,transparent);color:inherit;font:inherit;padding:5px 8px;display:flex;flex-direction:column;gap:3px;cursor:pointer;transition:background .14s,border-color .14s}',
+    '.dsh-agy-tail-tool-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.08));border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2))}',
+    '.dsh-agy-tail-tool-btn:disabled{cursor:default}',
+    '.dsh-agy-tail-tool-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#3b82f6);outline-offset:1px}',
+    '.dsh-agy-tail-tool-main{display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%}',
+    '.dsh-agy-tail-tool-name{font-weight:600;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;color:var(--dsw-alias-label-primary)}',
+    '.dsh-agy-tail-tool-title{color:var(--dsw-alias-label-secondary);font-size:11.5px;flex:1;min-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.dsh-agy-tail-tool-dur{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}',
+    '.dsh-agy-tail-tool-err{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;line-height:1.4;color:var(--dsw-alias-state-error-primary,#ef4444);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ef4444) 9%,transparent);border-radius:4px;padding:2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.dsh-agy-tail-tools-note{font-size:11px;color:var(--dsw-alias-label-tertiary);padding:2px 2px 0}',
 
     // Settings section
     '.dsh-agy-settings{max-width:100%;display:flex;flex-direction:column;gap:10px;padding:4px 0 0;font-size:13px;line-height:1.55;color:var(--dsw-alias-label-primary)}',
@@ -3179,8 +3238,17 @@
       // ── 4. Per-Turn Tail Summary Card (conversation.chat.turnTail) ──────
 
       function AcpTurnTailCardContent({ sessionId, turn, snapshot }) {
-        if (sessionId && snapshot && snapshot.sessionId && snapshot.sessionId !== sessionId) return null;
-        const summary = summarizeTurnForTail(snapshot, turn);
+        const [expanded, setExpanded] = useState(false);
+        const sessionMismatch = Boolean(
+          sessionId && snapshot && snapshot.sessionId && snapshot.sessionId !== sessionId
+        );
+        const summary = sessionMismatch ? null : summarizeTurnForTail(snapshot, turn);
+        const summaryTurnIndex = summary ? summary.turnIndex : -1;
+
+        useEffect(() => {
+          setExpanded(false);
+        }, [sessionId, summaryTurnIndex]);
+
         if (!summary) return null;
 
         const durText = summary.durationMs !== undefined ? formatDurationMs(summary.durationMs) : '';
@@ -3194,42 +3262,126 @@
         const turnSpeed = summary.usage && summary.durationMs > 0
           ? formatTokensPerSec(summary.usage.outputTokens, summary.durationMs)
           : '';
+        const turnTools = Array.isArray(summary.tools) ? summary.tools : [];
+        const hasTools = summary.toolCount > 0 && turnTools.length > 0;
+        const isExpanded = hasTools && expanded;
+        const hiddenToolCount = summary.toolCount > turnTools.length ? summary.toolCount - turnTools.length : 0;
 
         return h('div', {
           className: 'dsh-agy-tail',
           'data-dsh-agy-turn-tail': String(summary.turnIndex),
+          'data-acp-turn-is-latest': String(summary.isLatest === true),
+          'data-acp-tail-expanded': String(isExpanded),
         },
-          h('span', { className: 'dsh-agy-tail-brand' }, 'AGY ACP'),
-          summary.modelId ? h('span', { className: 'dsh-agy-badge' }, summary.modelId) : null,
-          h('span', null, '工具调用 ' + summary.toolCount + ' 次'),
-          durText ? h('span', null, '· 耗时 ' + durText) : null,
-          turnSpeed ? h('span', null, '· ' + turnSpeed) : null,
-          summary.usage && summary.usage.totalTokens > 0
-            ? h('span', null, '· ' + formatTokenCount(summary.usage.totalTokens) + ' tok')
-            : null,
-          turnCachePct ? h('span', null, '· 缓存 ' + turnCachePct) : null,
-          summary.deniedCount > 0
-            ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-acp-denied-badge': 'true' },
-                '⚠ ' + summary.deniedCount + ' 项被拒绝')
-            : null,
-          summary.failedCount > 0
-            ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-error', 'data-acp-failed-badge': 'true' },
-                '✕ ' + summary.failedCount + ' 项失败')
-            : null,
-          summary.status === 'cancelled'
-            ? h('span', { className: 'dsh-agy-badge' }, '已中断')
-            : null,
-          summary.status === 'error'
-            ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-error' }, '异常结束')
-            : null,
-          targetSid
-            ? h('button', {
-                type: 'button',
-                className: 'dsh-agy-btn dsh-agy-btn-sm',
-                style: { marginLeft: 'auto' },
-                'data-acp-open-sidebar': 'true',
-                onClick: () => openAcpPane(targetSid),
-              }, '查看工具轨迹 →')
+          h('div', { className: 'dsh-agy-tail-row' },
+            h('span', { className: 'dsh-agy-tail-brand' }, 'AGY ACP'),
+            !summary.isLatest && summary.turnIndex > 0
+              ? h('span', { className: 'dsh-agy-badge', 'data-acp-turn-history-badge': 'true' }, 'T' + summary.turnIndex)
+              : null,
+            summary.modelId ? h('span', { className: 'dsh-agy-badge' }, summary.modelId) : null,
+            h('span', null, '工具调用 ' + summary.toolCount + ' 次'),
+            durText ? h('span', null, '· 耗时 ' + durText) : null,
+            turnSpeed ? h('span', null, '· ' + turnSpeed) : null,
+            summary.usage && summary.usage.totalTokens > 0
+              ? h('span', null, '· ' + formatTokenCount(summary.usage.totalTokens) + ' tok')
+              : null,
+            turnCachePct ? h('span', null, '· 缓存 ' + turnCachePct) : null,
+            summary.deniedCount > 0
+              ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-acp-denied-badge': 'true' },
+                  '⚠ ' + summary.deniedCount + ' 项被拒绝')
+              : null,
+            summary.failedCount > 0
+              ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-error', 'data-acp-failed-badge': 'true' },
+                  '✕ ' + summary.failedCount + ' 项失败')
+              : null,
+            summary.status === 'cancelled'
+              ? h('span', { className: 'dsh-agy-badge' }, '已中断')
+              : null,
+            summary.status === 'error'
+              ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-error' }, '异常结束')
+              : null,
+            (hasTools || targetSid)
+              ? h('div', { className: 'dsh-agy-tail-actions' },
+                  hasTools
+                    ? h('button', {
+                        type: 'button',
+                        className: 'dsh-agy-btn dsh-agy-btn-sm',
+                        'data-acp-toggle-turn-tools': 'true',
+                        'aria-expanded': isExpanded,
+                        onClick: () => setExpanded((prev) => !prev),
+                      }, isExpanded ? '收起工具明细 ▴' : '展开工具明细 (' + turnTools.length + ') ▾')
+                    : null,
+                  targetSid
+                    ? h('button', {
+                        type: 'button',
+                        className: 'dsh-agy-btn dsh-agy-btn-sm',
+                        'data-acp-open-sidebar': 'true',
+                        onClick: () => openAcpPane(targetSid),
+                      }, '查看工具轨迹 →')
+                    : null
+                )
+              : null
+          ),
+          isExpanded
+            ? h('div', {
+                className: 'dsh-agy-tail-tools',
+                role: 'list',
+                'aria-label': '本轮工具调用明细',
+                'data-acp-turn-tools-list': String(summary.turnIndex),
+              },
+                ...turnTools.map((tool, idx) => {
+                  const statusMeta = TOOL_STATUS_META[tool.status] || TOOL_STATUS_META.in_progress;
+                  const kindLabel = TOOL_KIND_LABELS[tool.kind] || tool.kind || '工具';
+                  const toolDurMs = tool.startedAt > 0 && tool.updatedAt >= tool.startedAt
+                    ? tool.updatedAt - tool.startedAt
+                    : undefined;
+                  const fallbackLoc = Array.isArray(tool.locations) && tool.locations.length > 0
+                    ? normalizeWindowsPath(tool.locations[0])
+                    : '';
+                  const displayTitle = tool.title || fallbackLoc || '';
+                  const errSummary = tool.status === 'failed' && tool.outputSummary
+                    ? redactDisplayText(tool.outputSummary, 160)
+                    : '';
+                  return h('div', {
+                    key: tool.toolCallId || ('tail-tool-' + idx),
+                    className: 'dsh-agy-tail-tool-row',
+                    role: 'listitem',
+                    'data-acp-tail-tool-id': tool.toolCallId,
+                    'data-acp-tail-tool-status': tool.status,
+                  },
+                    h('button', {
+                      type: 'button',
+                      className: 'dsh-agy-tail-tool-btn',
+                      'data-acp-tail-tool-open': tool.toolCallId,
+                      disabled: !targetSid,
+                      title: '点击打开右侧栏查看完整参数与 Diff',
+                      onClick: () => { if (targetSid) openAcpPane(targetSid); },
+                    },
+                      h('div', { className: 'dsh-agy-tail-tool-main' },
+                        h('span', { className: 'dsh-agy-badge dsh-agy-badge-' + statusMeta.tone }, statusMeta.label),
+                        h('span', { className: 'dsh-agy-badge' }, kindLabel),
+                        h('span', { className: 'dsh-agy-tail-tool-name' }, tool.name),
+                        displayTitle
+                          ? h('span', { className: 'dsh-agy-tail-tool-title', title: displayTitle }, displayTitle)
+                          : null,
+                        h('span', { className: 'dsh-agy-tail-tool-dur' }, toolDurMs !== undefined ? formatDurationMs(toolDurMs) : '—')
+                      ),
+                      errSummary
+                        ? h('div', {
+                            className: 'dsh-agy-tail-tool-err',
+                            'data-acp-tail-tool-error': tool.toolCallId,
+                          }, errSummary)
+                        : null
+                    )
+                  );
+                }),
+                hiddenToolCount > 0
+                  ? h('div', {
+                      className: 'dsh-agy-tail-tools-note',
+                      'data-acp-tail-tools-note': 'true',
+                    }, 'ℹ 另有 ' + hiddenToolCount + ' 条较早工具记录未展示，完整参数与 Diff 请点击右侧栏查看。')
+                  : null
+              )
             : null
         );
       }
@@ -3240,7 +3392,7 @@
           sourceProps: props,
           sessionId,
           render: ({ snapshot }) => h(AcpTurnTailCardContent, {
-            key: sessionId || 'none',
+            key: (sessionId || 'none') + ':' + String(props.turn ?? 'latest'),
             sessionId,
             turn: props.turn,
             snapshot,
@@ -3513,6 +3665,7 @@
     formatErrorMessage,
     isValidSessionId,
     normalizeWindowsPath,
+    redactDisplayText,
     acpAddress,
     parseAcpAddress,
     normalizeAcpSnapshot,

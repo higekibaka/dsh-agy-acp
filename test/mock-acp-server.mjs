@@ -493,6 +493,77 @@ async function handlePrompt(id, params) {
       return;
     }
 
+    if (text.includes('[multi-hop-usage]')) {
+      sendUpdate(sessionId, {
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Inspecting multiple files across tool hops.' },
+      });
+      const call1 = {
+        sessionUpdate: 'tool_call',
+        toolCallId: `call_hop1_${Date.now()}`,
+        name: 'read_file',
+        args: { Path: 'O:\\AI\\a.js' },
+        status: 'in_progress',
+        kind: 'read',
+        title: 'File /O:/AI/a.js',
+        locations: [{ path: '/O:/AI/a.js' }],
+      };
+      sendUpdate(sessionId, call1);
+      sendUpdate(sessionId, {
+        ...call1,
+        sessionUpdate: 'tool_call_update',
+        status: 'completed',
+        rawOutput: { output: 'a.js ok' },
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 24000,
+        size: 1048576,
+      });
+
+      const call2 = {
+        sessionUpdate: 'tool_call',
+        toolCallId: `call_hop2_${Date.now()}`,
+        name: 'grep_search',
+        args: { Query: 'contextUsed' },
+        status: 'in_progress',
+        kind: 'search',
+        title: 'Search contextUsed',
+      };
+      sendUpdate(sessionId, call2);
+      sendUpdate(sessionId, {
+        ...call2,
+        sessionUpdate: 'tool_call_update',
+        status: 'completed',
+        rawOutput: { output: '3 matches' },
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 60000,
+        size: 1048576,
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Multi-hop analysis done.' },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 220000,
+            cachedReadTokens: 880000,
+            cachedWriteTokens: 0,
+            outputTokens: 5000,
+            thoughtTokens: 1200,
+            totalTokens: 1105000,
+          },
+        },
+      });
+      return;
+    }
+
     // Emit thought chunk
     sendUpdate(sessionId, {
       sessionUpdate: 'agent_thought_chunk',

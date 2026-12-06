@@ -8,6 +8,7 @@ const require = createRequire(import.meta.url);
 const plugin = require('../index.js');
 const { AgyAcpService, matchesReadOnlyMcpAllowlist } = require('../src/service.js');
 const {
+  ACP_CONFIG_DEFAULTS,
   ACP_METHODS,
   PLUGIN_ID,
   PROVIDER_ID,
@@ -15,6 +16,7 @@ const {
   TYPERT_SERVICE_NAME,
   extractFullCommand,
   isReadOnlyToolKind,
+  normalizeHostUsageForContext,
   normalizeReadOnlyMcpTools,
   normalizeUsageSummary,
   parseAgyUsageCliJson,
@@ -1990,6 +1992,305 @@ test('Pure in-memory coordinator bridge isolation: allow_once for own dsh_swarm_
     // 4. Tainted session reports hasMappedAcpSession === false
     service._taintAcpSession(acpId, { dshSessionId: 'coord-main-1' });
     assert.equal(service.hasMappedAcpSession('coord-main-1'), false);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('showToolProgressInReasoning defaults to false & normalizeHostUsageForContext scales multi-hop usage without mutating billing snapshot', async () => {
+  assert.equal(ACP_CONFIG_DEFAULTS.showToolProgressInReasoning, false);
+
+  // 1. Pure unit tests for normalizeHostUsageForContext
+  // 1a. Exact proportional scaling (1.1M cumulative prompt -> 60k contextUsed)
+  assert.deepEqual(
+    normalizeHostUsageForContext(
+      {
+        inputTokens: 220000,
+        cacheReadTokens: 880000,
+        cacheWriteTokens: 0,
+        outputTokens: 5000,
+        reasoningTokens: 1200,
+        totalTokens: 1105000,
+      },
+      60000
+    ),
+    {
+      inputTokens: 12000,
+      cacheReadTokens: 48000,
+      cacheWriteTokens: 0,
+      outputTokens: 5000,
+      reasoningTokens: 1200,
+      totalTokens: 65000,
+    }
+  );
+
+  // 1b. Non-divisible 3-way split uses Largest Remainder Method (exact sum === contextUsed, zero drift)
+  const split3 = normalizeHostUsageForContext(
+    {
+      inputTokens: 100000,
+      cacheReadTokens: 100000,
+      cacheWriteTokens: 100000,
+      outputTokens: 500,
+      reasoningTokens: 100,
+      totalTokens: 300500,
+    },
+    10000
+  );
+  assert.equal(split3.inputTokens + split3.cacheReadTokens + split3.cacheWriteTokens, 10000);
+  assert.equal(split3.totalTokens, 10500);
+  assert.deepEqual(split3, {
+    inputTokens: 3334,
+    cacheReadTokens: 3333,
+    cacheWriteTokens: 3333,
+    outputTokens: 500,
+    reasoningTokens: 100,
+    totalTokens: 10500,
+  });
+
+  // 1c. Single-hop (promptSum <= contextUsed) and absent/zero contextUsed remain untouched
+  const singleHop = {
+    inputTokens: 2000,
+    cacheReadTokens: 1500,
+    cacheWriteTokens: 100,
+    outputTokens: 400,
+    reasoningTokens: 180,
+    totalTokens: 4000,
+  };
+  assert.deepEqual(normalizeHostUsageForContext(singleHop, 4000), singleHop);
+  assert.deepEqual(normalizeHostUsageForContext(singleHop, 3600), singleHop);
+  assert.deepEqual(normalizeHostUsageForContext(singleHop, 0), singleHop);
+  assert.deepEqual(normalizeHostUsageForContext(singleHop, undefined), singleHop);
+
+  // 2. End-to-end runChatTurn verification: default omits tool_progress, emits scaled host usage, keeps full snapshot billing
+  const service = createService();
+  try {
+    assert.equal(service.config.showToolProgressInReasoning, false);
+    const events = [];
+    const result = await service.runChatTurn({
+      sessionId: 'sess-multihop-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: '[multi-hop-usage]' }],
+      onEvent: (ev) => events.push(ev),
+    });
+
+    assert.equal(events.some((ev) => ev.type === 'tool_progress'), false);
+    const usageEv = events.find((ev) => ev.type === 'usage');
+    assert.ok(usageEv);
+    assert.deepEqual(usageEv.usage, {
+      inputTokens: 12000,
+      cacheReadTokens: 48000,
+      cacheWriteTokens: 0,
+      outputTokens: 5000,
+      reasoningTokens: 1200,
+      totalTokens: 65000,
+    });
+
+    // Returned usage & snapshot retain exact real cumulative billing totals
+    assert.equal(result.usage.totalTokens, 1105000);
+    const snap = service.getSessionSnapshot('sess-multihop-1');
+    assert.equal(snap.usage.totalInput, 220000);
+    assert.equal(snap.usage.cacheRead, 880000);
+    assert.equal(snap.usage.cacheWrite, 0);
+    assert.equal(snap.usage.totalOutput, 5000);
+    assert.equal(snap.usage.thinking, 1200);
+    assert.equal(snap.usage.totalTokens, 1105000);
+    assert.equal(snap.usage.contextUsed, 60000);
+    assert.equal(snap.usage.contextSize, 1048576);
+    assert.equal(snap.lastTurn.usage.totalTokens, 1105000);
+    assert.equal(snap.lastTurn.toolCount, 2);
+  } finally {
+    service.dispose();
+  }
+});
+
+test('ACP-P1-1: monotonic turnIndex across failed/errored turns prevents tool bleed & contextReset clears stale contextUsed (in-memory)', async () => {
+  let sessionSeq = 0;
+  let mode = 'fail-with-tool';
+  let forceResumeFail = false;
+
+  const mockClientFactory = () => {
+    const listeners = new Map();
+    return {
+      procEpoch: 1,
+      isAlive: true,
+      onExit() {},
+      async ensureReady() {},
+      async newSession() {
+        sessionSeq += 1;
+        return {
+          sessionId: `acp-mono-${sessionSeq}`,
+          models: { currentModelId: 'gemini-4-neon-high', availableModels: [] },
+          modes: { currentModeId: 'default' },
+        };
+      },
+      async resumeSession(opts) {
+        if (forceResumeFail) {
+          throw new Error('simulated resume failure');
+        }
+        return {
+          sessionId: opts.sessionId,
+          models: { currentModelId: 'gemini-4-neon-high' },
+          modes: { currentModeId: 'default' },
+        };
+      },
+      async setModel() {},
+      async setMode() {},
+      onSessionUpdate(sid, fn) {
+        listeners.set(sid, fn);
+        return () => listeners.delete(sid);
+      },
+      async prompt({ sessionId }) {
+        const emit = listeners.get(sessionId);
+        if (mode === 'fail-with-tool') {
+          emit?.({
+            sessionUpdate: 'tool_call',
+            toolCallId: `call_fail_${sessionId}`,
+            name: 'run_command',
+            kind: 'execute',
+            title: 'Failing build',
+            status: 'in_progress',
+          });
+          emit?.({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: `call_fail_${sessionId}`,
+            name: 'run_command',
+            kind: 'execute',
+            title: 'Failing build',
+            status: 'failed',
+            rawOutput: { error: 'boom (exit 1)' },
+          });
+          emit?.({
+            sessionUpdate: 'usage_update',
+            used: 42000,
+            size: 1048576,
+          });
+          const err = new Error('Simulated turn timeout');
+          err.code = 'ACP_TIMEOUT';
+          err.tainted = true;
+          throw err;
+        }
+        emit?.({
+          sessionUpdate: 'tool_call',
+          toolCallId: `call_ok_${sessionId}`,
+          name: 'read_file',
+          kind: 'read',
+          title: 'Read ok',
+          status: 'in_progress',
+        });
+        emit?.({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: `call_ok_${sessionId}`,
+          name: 'read_file',
+          kind: 'read',
+          title: 'Read ok',
+          status: 'completed',
+        });
+        emit?.({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Retry succeeded.' },
+        });
+        return {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 500,
+            cachedReadTokens: 0,
+            cachedWriteTokens: 0,
+            outputTokens: 50,
+            thoughtTokens: 0,
+            totalTokens: 550,
+          },
+        };
+      },
+      cancelSession() {},
+      async closeSession() {},
+      dispose() {},
+    };
+  };
+
+  const service = new AgyAcpService({
+    config: { defaultMode: 'default' },
+    clientFactory: mockClientFactory,
+  });
+
+  try {
+    // 1. Main chat turn 1 fails after recording a failed tool and contextUsed=42000 (and taints ACP session)
+    await assert.rejects(
+      () =>
+        service.runChatTurn({
+          sessionId: 'chat-mono-1',
+          cwd: process.cwd(),
+          modelId: 'gemini-4-neon-high',
+          prompt: [{ type: 'text', text: 'first attempt' }],
+        }),
+      (err) => err.code === 'ACP_TIMEOUT'
+    );
+    const snapAfterFail = service.getSessionSnapshot('chat-mono-1');
+    assert.equal(snapAfterFail.lastTurn.turnIndex, 1);
+    assert.equal(snapAfterFail.lastTurn.status, 'error');
+    assert.equal(snapAfterFail.usage.turns, 0, 'failed turn must not increment completed turns');
+    assert.equal(snapAfterFail.usage.contextUsed, 42000);
+    assert.equal(snapAfterFail.tools.length, 1);
+    assert.equal(snapAfterFail.tools[0].turnIndex, 1);
+    assert.equal(snapAfterFail.tools[0].status, 'failed');
+
+    // 2. Retry turn must allocate turnIndex=2 (never collide with turn 1), isolate tools, and clear stale contextUsed on contextReset
+    mode = 'succeed-with-tool';
+    const retryRes = await service.runChatTurn({
+      sessionId: 'chat-mono-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      prompt: [{ type: 'text', text: 'second attempt' }],
+    });
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.contextReset, true);
+
+    const snapAfterRetry = service.getSessionSnapshot('chat-mono-1');
+    assert.equal(snapAfterRetry.lastTurn.turnIndex, 2, 'retry turn must advance turnIndex monotonically');
+    assert.equal(snapAfterRetry.lastTurn.toolCount, 1);
+    assert.equal(snapAfterRetry.usage.turns, 1);
+    assert.equal(snapAfterRetry.usage.contextUsed, 0, 'contextReset must clear stale contextUsed before new usage_update');
+    const turn2Tools = snapAfterRetry.tools.filter((t) => t.turnIndex === 2);
+    assert.equal(turn2Tools.length, 1);
+    assert.equal(turn2Tools[0].name, 'read_file');
+    assert.equal(turn2Tools[0].status, 'completed');
+    assert.equal(
+      snapAfterRetry.tools.filter((t) => t.turnIndex === 1 && t.status === 'failed').length,
+      1,
+      'turn 1 failed tool remains isolated under turnIndex=1'
+    );
+
+    // 3. Direct worker turn also advances turnIndex monotonically across failure -> retry & clears contextUsed on contextReset
+    mode = 'fail-with-tool';
+    const w1 = await service.runDirectTurn({
+      workerKey: 'worker-mono-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: 'worker fail attempt',
+    });
+    assert.equal(w1.ok, false);
+    const wSnap1 = service.getSessionSnapshot('worker-mono-1');
+    assert.equal(wSnap1.lastTurn.turnIndex, 1);
+    assert.equal(wSnap1.usage.turns, 0);
+    assert.equal(wSnap1.usage.contextUsed, 42000);
+
+    mode = 'succeed-with-tool';
+    forceResumeFail = true;
+    const w2 = await service.runDirectTurn({
+      workerKey: 'worker-mono-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      mode: 'plan',
+      prompt: 'worker retry attempt',
+    });
+    assert.equal(w2.ok, true);
+    assert.equal(w2.contextReset, true);
+    const wSnap2 = service.getSessionSnapshot('worker-mono-1');
+    assert.equal(wSnap2.lastTurn.turnIndex, 2);
+    assert.equal(wSnap2.usage.turns, 1);
+    assert.equal(wSnap2.usage.contextUsed, 0);
+    assert.equal(wSnap2.tools.filter((t) => t.turnIndex === 2).length, 1);
   } finally {
     service.dispose();
   }

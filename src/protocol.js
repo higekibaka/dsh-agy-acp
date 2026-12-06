@@ -57,7 +57,7 @@ const ACP_CONFIG_DEFAULTS = Object.freeze({
   agyExecutable: '',
   defaultMode: 'default',
   autoApproveReadOnly: true,
-  showToolProgressInReasoning: true,
+  showToolProgressInReasoning: false,
   processPerSession: false,
   customAgent: '',
   permissionTimeoutMs: 300000,
@@ -729,6 +729,89 @@ function normalizeUsageSummary(raw) {
   };
 }
 
+/**
+ * Normalize a turn's cumulative ACP usage before reporting `type: 'usage'` to the DSH host.
+ *
+ * Multi-hop AGY tool loops sum billing tokens across every internal model step (e.g. 1.1M
+ * cumulative input across 11 tool calls), whereas `usage_update` reports the real final
+ * context-window occupancy (`contextUsed`, e.g. 60k). DSH / `dsh-context` derives context
+ * window usage from the emitted message usage's prompt tokens, so when `contextUsed > 0`
+ * and `inputTokens + cacheReadTokens + cacheWriteTokens > contextUsed`, scale those three
+ * fields proportionally (via Largest Remainder Method so their sum equals `contextUsed`
+ * exactly) and recompute `totalTokens = contextUsed + outputTokens`.
+ *
+ * Single-hop turns (`promptSum <= contextUsed`) or turns without `contextUsed` are returned
+ * unchanged. Callers must keep full unscaled billing totals in `rec.usage` / `lastTurn.usage`.
+ */
+function normalizeHostUsageForContext(usage, contextUsed) {
+  if (!isPlainObject(usage)) return null;
+  const inputTokens = coerceNonNegInt(usage.inputTokens, 0);
+  const cacheReadTokens = coerceNonNegInt(usage.cacheReadTokens ?? usage.cachedReadTokens, 0);
+  const cacheWriteTokens = coerceNonNegInt(usage.cacheWriteTokens ?? usage.cachedWriteTokens, 0);
+  const outputTokens = coerceNonNegInt(usage.outputTokens, 0);
+  const reasoningTokens = coerceNonNegInt(usage.reasoningTokens ?? usage.thoughtTokens, 0);
+  const promptSum = inputTokens + cacheReadTokens + cacheWriteTokens;
+  const fallbackTotal = promptSum + outputTokens;
+  const totalTokens = coerceNonNegInt(usage.totalTokens, fallbackTotal);
+
+  const safeContextUsed =
+    typeof contextUsed === 'number' && Number.isFinite(contextUsed) && contextUsed > 0
+      ? Math.round(contextUsed)
+      : 0;
+
+  if (safeContextUsed <= 0 || promptSum <= safeContextUsed) {
+    return {
+      inputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      outputTokens,
+      reasoningTokens,
+      totalTokens,
+    };
+  }
+
+  const parts = [inputTokens, cacheReadTokens, cacheWriteTokens].map((raw, idx) => {
+    const product = raw * safeContextUsed;
+    const exact =
+      product <= Number.MAX_SAFE_INTEGER
+        ? product / promptSum
+        : (raw / promptSum) * safeContextUsed;
+    const floored = Math.floor(exact);
+    return {
+      idx,
+      raw,
+      floored,
+      remainder: exact - floored,
+    };
+  });
+
+  let remaining = safeContextUsed - parts.reduce((acc, p) => acc + p.floored, 0);
+  const order = [...parts].sort((a, b) => {
+    if (b.remainder !== a.remainder) return b.remainder - a.remainder;
+    if (b.raw !== a.raw) return b.raw - a.raw;
+    return a.idx - b.idx;
+  });
+  for (let i = 0; i < order.length && remaining > 0; i += 1) {
+    if (order[i].raw > 0) {
+      order[i].floored += 1;
+      remaining -= 1;
+    }
+  }
+
+  const scaledInput = parts[0].floored;
+  const scaledCacheRead = parts[1].floored;
+  const scaledCacheWrite = parts[2].floored;
+
+  return {
+    inputTokens: scaledInput,
+    cacheReadTokens: scaledCacheRead,
+    cacheWriteTokens: scaledCacheWrite,
+    outputTokens,
+    reasoningTokens,
+    totalTokens: scaledInput + scaledCacheRead + scaledCacheWrite + outputTokens,
+  };
+}
+
 function normalizeToolEntry(raw) {
   const statusRaw = coerceString(raw?.status, 'in_progress');
   const status = TOOL_STATUSES.includes(statusRaw) ? statusRaw : 'in_progress';
@@ -1123,6 +1206,7 @@ module.exports = {
   summarizeToolOutput,
   formatToolProgressLine,
   normalizeUsageSummary,
+  normalizeHostUsageForContext,
   normalizeToolEntry,
   normalizePermissionEntry,
   normalizeLastTurn,
