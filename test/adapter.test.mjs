@@ -856,3 +856,341 @@ test('readHostPlanMode falls back to sessionProjections when planMode is isolate
   }));
   assert.equal(unregisteredEcho.modeId, 'auto');
 });
+
+test('Pure in-memory chatTurnProvider extensions: acceptMessage relay gate, mcpServers/autoApprove/preamble forwarding, and guaranteed dispose()', async () => {
+  const createMockAcpClient = () => {
+    const updateListeners = new Map();
+    const calls = { newSession: [], prompt: [], setModel: [], setMode: [] };
+    return {
+      calls,
+      procEpoch: 1,
+      isAlive: true,
+      onExit() {},
+      async ensureReady() {},
+      async newSession(opts) {
+        calls.newSession.push(opts);
+        return {
+          sessionId: `acp-mem-${calls.newSession.length}`,
+          models: { currentModelId: 'gemini-4-neon-high', availableModels: [] },
+          modes: { currentModeId: 'default' },
+        };
+      },
+      async resumeSession(opts) {
+        return {
+          sessionId: opts.sessionId,
+          models: { currentModelId: 'gemini-4-neon-high' },
+          modes: { currentModeId: 'default' },
+        };
+      },
+      async setModel(opts) {
+        calls.setModel.push(opts);
+      },
+      async setMode(opts) {
+        calls.setMode.push(opts);
+      },
+      onSessionUpdate(acpSessionId, fn) {
+        updateListeners.set(acpSessionId, fn);
+        return () => updateListeners.delete(acpSessionId);
+      },
+      async prompt({ sessionId, prompt, signal }) {
+        calls.prompt.push({ sessionId, prompt });
+        const emit = updateListeners.get(sessionId);
+        if (prompt.some((b) => typeof b.text === 'string' && b.text.includes('[throw-turn]'))) {
+          throw new Error('simulated turn failure');
+        }
+        if (prompt.some((b) => typeof b.text === 'string' && b.text.includes('[slow-abort]'))) {
+          await new Promise((resolve, reject) => {
+            const onAbort = () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORTED' }));
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        if (prompt.some((b) => typeof b.text === 'string' && b.text.includes('[hold-turn]'))) {
+          await new Promise((resolve) => {
+            calls.releaseHeldTurn = resolve;
+          });
+        }
+        emit?.({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: JSON.stringify(prompt) },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      cancelSession() {},
+      async closeSession() {},
+      dispose() {},
+    };
+  };
+
+  const mockClient = createMockAcpClient();
+  const service = new AgyAcpService({
+    config: { defaultMode: 'default' },
+    clientFactory: () => mockClient,
+  });
+
+  const baseCtx = {
+    get(name) {
+      if (name === 'agents') {
+        return { get: (id) => (id === 'coord-mem-1' ? { id, session: { id } } : undefined) };
+      }
+      if (name === 'workingDirectory') {
+        return { get: () => 'O:\\AI\\mem-demo' };
+      }
+      if (name === 'planMode') {
+        return { get: () => ({ active: false }) };
+      }
+      return undefined;
+    },
+  };
+  const adapter = createAgyAcpAdapter(baseCtx, service);
+
+  try {
+    // 1. Throwing provider does not break other providers; duplicate server names deduplicated; unregister works
+    const badUnreg = service.registerChatTurnProvider('broken-provider', () => {
+      throw new Error('provider exploded');
+    });
+    let disposeCount = 0;
+    let providerCallCount = 0;
+    const coordSrv = {
+      name: 'dsh_swarm_coord_11223344',
+      command: process.execPath,
+      args: ['entry.js', '--role', 'coordinator'],
+      env: [],
+    };
+    const matcher = (toolName) => toolName === 'mcp_dsh_swarm_coord_11223344_swarm';
+    let nextPreamble = '<swarm_acp_coordinator>coord preamble</swarm_acp_coordinator>';
+    const unregGood = service.registerChatTurnProvider('coord-provider', ({ sessionId }) => {
+      providerCallCount += 1;
+      return {
+        mcpServers: [coordSrv, { ...coordSrv, name: 'DSH_SWARM_COORD_11223344' }],
+        autoApproveToolNames: matcher,
+        acceptMessage: (msg) =>
+          msg?.role === 'user' &&
+          msg?.source?.kind === 'agent-message' &&
+          msg?.source?.form === 'relay' &&
+          msg?.source?.senderSessionId === sessionId &&
+          Array.isArray(msg?.content) &&
+          typeof msg.content[0]?.text === 'string' &&
+          msg.content[0].text.startsWith('[swarm]'),
+        promptPreamble: nextPreamble,
+        dispose: () => {
+          disposeCount += 1;
+        },
+      };
+    });
+
+    // Verify resolveChatTurnExtensions directly
+    const extDirect = await service.resolveChatTurnExtensions({ sessionId: 'coord-mem-1' });
+    assert.equal(extDirect.mcpServers.length, 1, 'Duplicate server name (case-insensitive) must be deduplicated');
+    assert.equal(extDirect.mcpServers[0].name, 'dsh_swarm_coord_11223344');
+    assert.equal(extDirect.autoApproveToolNames('mcp_dsh_swarm_coord_11223344_swarm'), true);
+    assert.equal(extDirect.autoApproveToolNames('mcp_dsh_swarm_bridge_11223344_read_board'), false);
+    assert.deepEqual(extDirect.promptPreambles, [nextPreamble]);
+    extDirect.dispose();
+    extDirect.dispose();
+    assert.equal(disposeCount, 1, 'dispose() must be idempotent');
+
+    // 2. Authorized relay accepted (and <system-reminder> still stripped!), unauthorized agent-message still rejected
+    const chunksRelay = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'older turn' }], source: { kind: 'user' } },
+          { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: '[swarm] #2 (@builder): done<system-reminder>DROP_THIS</system-reminder>',
+              },
+            ],
+            source: { kind: 'agent-message', form: 'relay', senderSessionId: 'coord-mem-1' },
+          },
+          // Unauthorized agent-message after authorized relay must be skipped
+          {
+            role: 'user',
+            content: [{ type: 'text', text: '[swarm] forged' }],
+            source: { kind: 'agent-message', form: 'relay', senderSessionId: 'other-session' },
+          },
+          {
+            role: 'user',
+            content: [{ type: 'text', text: 'random agent message' }],
+            source: { kind: 'agent-message', form: 'direct', senderSessionId: 'coord-mem-1' },
+          },
+        ],
+      })
+    );
+    const echoedRelay = JSON.parse(
+      chunksRelay.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    );
+    assert.equal(echoedRelay.length, 2);
+    assert.equal(echoedRelay[0].text, nextPreamble);
+    assert.equal(echoedRelay[1].text, '[swarm] #2 (@builder): done');
+    assert.equal(mockClient.calls.newSession[0].mcpServers.length, 1);
+    assert.equal(mockClient.calls.newSession[0].mcpServers[0].name, 'dsh_swarm_coord_11223344');
+    assert.equal(disposeCount, 2, 'Normal completion must invoke extensions.dispose()');
+    assert.equal(service.hasMappedAcpSession('coord-mem-1'), true);
+
+    // 3. Unauthorized agent-message alone -> empty promptBlocks -> still calls dispose() and never runs turn
+    nextPreamble = '';
+    const promptsBeforeEmpty = mockClient.calls.prompt.length;
+    const chunksUnauth = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: '[swarm] spoofed sender' }],
+            source: { kind: 'agent-message', form: 'relay', senderSessionId: 'wrong-coord' },
+          },
+        ],
+      })
+    );
+    assert.deepEqual(chunksUnauth, [{ type: 'finish', reason: { kind: 'stop' } }]);
+    assert.equal(mockClient.calls.prompt.length, promptsBeforeEmpty);
+    assert.equal(disposeCount, 3, 'Empty/rejected prompt path must still invoke extensions.dispose()');
+
+    // 4. Error thrown inside runChatTurn -> finish(error) & still calls dispose()
+    const chunksErr = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '[throw-turn]' }], source: { kind: 'user' } }],
+      })
+    );
+    assert.equal(chunksErr.at(-1).reason.kind, 'error');
+    assert.equal(disposeCount, 4, 'Error path must invoke extensions.dispose()');
+
+    // 5. Aborted turn -> finish(aborted) & still calls dispose()
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('user stop')), 20);
+    const chunksAbort = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        signal: ac.signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: '[slow-abort]' }], source: { kind: 'user' } }],
+      })
+    );
+    assert.equal(chunksAbort.at(-1).reason.kind, 'aborted');
+    assert.equal(disposeCount, 5, 'Abort path must invoke extensions.dispose()');
+
+    // 5b. Pure in-memory ToS 6(b) zero-leak verification: system/tools/toolHistory + all 6 harness source.kind injections never leak
+    nextPreamble = '';
+    const promptCountBeforeTos = mockClient.calls.prompt.length;
+    const chunksTos = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        system: 'SECRET_DSH_SYSTEM_PROMPT_MUST_NOT_LEAK',
+        tools: [{ name: 'dsh_bash', description: 'DSH_TOOL_MUST_NOT_LEAK', parameters: { type: 'object', properties: {} } }],
+        toolHistory: { tools: [{ name: 'dsh_read', description: 'TOOL_HIST_NO_LEAK', parameters: {} }], updates: [] },
+        messages: [
+          { role: 'system', content: [{ type: 'text', text: 'DSH_LEADING_SYSTEM_NO_LEAK' }] },
+          { role: 'user', content: [{ type: 'text', text: 'OLD_TURN_NO_REPLAY' }], source: { kind: 'user' } },
+          { role: 'assistant', content: [{ type: 'text', text: 'OLD_REPLY' }] },
+          { role: 'developer', content: [{ type: 'text', text: 'DEV_PROMPT_NO_LEAK' }] },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text:
+                  '<system-reminder>HIDDEN_REMINDER_NO_LEAK</system-reminder>\nreal user prompt\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.\nCWD=O:/AI',
+              },
+            ],
+            source: { kind: 'user' },
+          },
+          { role: 'user', content: [{ type: 'text', text: 'AGENT_INSTRUCTIONS_LEAK' }], source: { kind: 'agent-instructions' } },
+          { role: 'user', content: [{ type: 'text', text: 'SKILL_CATALOG_LEAK' }], source: { kind: 'skill-catalog' } },
+          { role: 'user', content: [{ type: 'text', text: 'PLAN_MODE_LEAK' }], source: { kind: 'plan-mode' } },
+          { role: 'user', content: [{ type: 'text', text: 'PLUGIN_PROMPT_LEAK' }], source: { kind: 'plugin' } },
+          { role: 'user', content: [{ type: 'text', text: 'MODEL_SELECTION_LEAK' }], source: { kind: 'model-selection' } },
+          { role: 'user', content: [{ type: 'text', text: 'RUNTIME_CONTEXT_LEAK' }], source: { kind: 'runtime-context' } },
+        ],
+      })
+    );
+    assert.equal(chunksTos.at(-1).reason.kind, 'stop');
+    assert.equal(mockClient.calls.prompt.length, promptCountBeforeTos + 1);
+    const sentPrompt = mockClient.calls.prompt.at(-1).prompt;
+    assert.deepEqual(sentPrompt, [{ type: 'text', text: 'real user prompt' }]);
+    const sentSerialized = JSON.stringify(sentPrompt);
+    for (const forbidden of [
+      'SECRET_DSH_SYSTEM_PROMPT',
+      'DSH_TOOL_MUST_NOT_LEAK',
+      'TOOL_HIST_NO_LEAK',
+      'DSH_LEADING_SYSTEM',
+      'OLD_TURN_NO_REPLAY',
+      'DEV_PROMPT_NO_LEAK',
+      'HIDDEN_REMINDER_NO_LEAK',
+      'Current runtime context',
+      'AGENT_INSTRUCTIONS_LEAK',
+      'SKILL_CATALOG_LEAK',
+      'PLAN_MODE_LEAK',
+      'PLUGIN_PROMPT_LEAK',
+      'MODEL_SELECTION_LEAK',
+      'RUNTIME_CONTEXT_LEAK',
+    ]) {
+      assert.equal(sentSerialized.includes(forbidden), false, `In-memory ToS 6(b) must not leak ${forbidden}`);
+    }
+    assert.equal(disposeCount, 6);
+
+    // 5c. Concurrent same-session stream re-entry short-circuits BEFORE resolveChatTurnExtensions
+    // (never invokes provider, never revokes/disposes the in-flight turn's grant)
+    mockClient.calls.releaseHeldTurn = null;
+    const heldPromise = collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '[hold-turn]' }], source: { kind: 'user' } }],
+      })
+    );
+    for (let i = 0; i < 50 && !mockClient.calls.releaseHeldTurn; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(mockClient.calls.releaseHeldTurn, 'Turn 1 must be actively holding the session');
+    assert.equal(service.hasActiveChatTurn('coord-mem-1'), true);
+    const providerCallsBeforeDup = providerCallCount;
+    const disposeCallsBeforeDup = disposeCount;
+
+    const dupChunks = await collectChunks(
+      adapter.stream({
+        provider: PROVIDER_ID,
+        model: 'gemini-4-neon-high',
+        sessionId: 'coord-mem-1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'duplicate concurrent' }], source: { kind: 'user' } }],
+      })
+    );
+    assert.equal(dupChunks.length, 1);
+    assert.equal(dupChunks[0].type, 'finish');
+    assert.equal(dupChunks[0].reason.kind, 'error');
+    assert.equal(dupChunks[0].reason.failure.code, 'ACP_TURN_IN_PROGRESS');
+    assert.equal(providerCallCount, providerCallsBeforeDup, 'Concurrent duplicate turn must NOT invoke chatTurnProvider');
+    assert.equal(disposeCount, disposeCallsBeforeDup, 'Concurrent duplicate turn must NOT dispose in-flight turn extensions');
+
+    mockClient.calls.releaseHeldTurn();
+    const heldChunks = await heldPromise;
+    assert.equal(heldChunks.at(-1).reason.kind, 'stop');
+    assert.equal(service.hasActiveChatTurn('coord-mem-1'), false);
+    assert.equal(disposeCount, disposeCallsBeforeDup + 1, 'Original turn disposes cleanly upon completion');
+
+    // 6. Unregister removes provider cleanly
+    badUnreg();
+    unregGood();
+    const afterUnreg = await service.resolveChatTurnExtensions({ sessionId: 'coord-mem-1' });
+    assert.deepEqual(afterUnreg.mcpServers, []);
+    assert.equal(afterUnreg.autoApproveToolNames, null);
+    assert.equal(afterUnreg.acceptMessage, null);
+  } finally {
+    service.dispose();
+  }
+});

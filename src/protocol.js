@@ -26,7 +26,7 @@ const ACP_MODES = Object.freeze(['default', 'accept-edits', 'auto', 'plan']);
 const READ_ONLY_TOOL_KINDS = Object.freeze(['read', 'search', 'fetch']);
 const MAX_READ_ONLY_MCP_TOOLS = 100;
 const READ_ONLY_MCP_ENTRY_RE = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
-const SWARM_BRIDGE_SERVER_PREFIX_RE = /^dsh_swarm_bridge(?:_|$)/i;
+const SWARM_BRIDGE_SERVER_PREFIX_RE = /^dsh_swarm_(?:bridge|coord)(?:_|$)/i;
 const ACP_PHASES = Object.freeze([
   'idle',
   'starting',

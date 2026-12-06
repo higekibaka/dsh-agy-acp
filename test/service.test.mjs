@@ -1726,3 +1726,271 @@ test('Read-only tool kinds (read/search/fetch) and exact readOnlyMcpTools allowl
     strictSvc.dispose();
   }
 });
+
+test('Pure in-memory coordinator bridge isolation: allow_once for own dsh_swarm_coord_*, hard-deny foreign coord/worker bridges & worker->coord', async () => {
+  const SINGLE_ALLOW = [
+    { optionId: 'allow_once', name: 'Allow Once', kind: 'allow_once' },
+    { optionId: 'allow_always', name: 'Allow Always', kind: 'allow_always' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ];
+  const ONLY_ALWAYS = [{ optionId: 'allow_always', name: 'Allow Always', kind: 'allow_always' }];
+
+  const ownCoordSrv = 'dsh_swarm_coord_11aa22bb';
+  const otherCoordSrv = 'dsh_swarm_coord_99cc88dd';
+  const workerBridgeSrv = 'dsh_swarm_bridge_33ee44ff';
+
+  const coordMatcher = (toolName, toolCall) => {
+    const allowed = new Set(['swarm', 'read_board', 'post_message', 'swarm_wait']);
+    for (const t of allowed) {
+      if (toolName === `mcp_${ownCoordSrv}_${t}`) return true;
+    }
+    if (toolName === 'call_mcp_tool') {
+      const s = toolCall?.args?.ServerName ?? toolCall?.args?.serverName;
+      const t = toolCall?.args?.ToolName ?? toolCall?.args?.toolName;
+      return s === ownCoordSrv && allowed.has(t);
+    }
+    return false;
+  };
+
+  let capturedPermCallback = null;
+  let newSessionCount = 0;
+  let resumeSessionCount = 0;
+  let activePromptResolver = null;
+  const mockClientFactory = (_cfg, callbacks) => {
+    capturedPermCallback = callbacks.onPermissionRequest;
+    const listeners = new Map();
+    const client = {
+      procEpoch: 11,
+      isAlive: true,
+      onExit() {},
+      async ensureReady() {},
+      async newSession(opts) {
+        newSessionCount += 1;
+        return {
+          sessionId: `acp-coord-mem-${newSessionCount}`,
+          models: { currentModelId: 'gemini-4-neon-high', availableModels: [] },
+          modes: { currentModeId: 'default' },
+          _mcpServers: opts.mcpServers,
+        };
+      },
+      async resumeSession(opts) {
+        resumeSessionCount += 1;
+        return {
+          sessionId: opts.sessionId,
+          models: { currentModelId: 'gemini-4-neon-high' },
+          modes: { currentModeId: 'default' },
+        };
+      },
+      async setModel() {},
+      async setMode() {},
+      onSessionUpdate(sid, fn) {
+        listeners.set(sid, fn);
+        return () => listeners.delete(sid);
+      },
+      async prompt({ sessionId }) {
+        return new Promise((resolve) => {
+          activePromptResolver = () => {
+            listeners.get(sessionId)?.({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'done' },
+            });
+            resolve({ stopReason: 'end_turn' });
+          };
+        });
+      },
+      cancelSession() {},
+      async closeSession() {},
+      dispose() {},
+    };
+    return client;
+  };
+
+  // normalizeReadOnlyMcpTools must also strip dsh_swarm_coord* entries
+  assert.deepEqual(
+    normalizeReadOnlyMcpTools([
+      'dsh_swarm_coord/swarm',
+      `dsh_swarm_coord_11aa22bb/read_board`,
+      'dsh_swarm_bridge_33ee44ff/read_board',
+      'context7/query-docs',
+    ]),
+    ['context7/query-docs']
+  );
+
+  const service = new AgyAcpService({
+    config: { defaultMode: 'auto' },
+    clientFactory: mockClientFactory,
+  });
+
+  try {
+    assert.equal(service.hasMappedAcpSession('coord-main-1'), false);
+
+    const mcpServers = [
+      {
+        name: ownCoordSrv,
+        command: process.execPath,
+        args: ['entry.js', '--role', 'coordinator', '--server-name', ownCoordSrv],
+        env: [],
+      },
+    ];
+
+    // Start live main chat turn in Plan mode with exact coordinator allowlist
+    const turnPromise = service.runChatTurn({
+      sessionId: 'coord-main-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      planMode: true,
+      prompt: [{ type: 'text', text: 'orchestrate' }],
+      mcpServers,
+      autoApproveToolNames: coordMatcher,
+    });
+
+    // Wait until prompt is active and session leased
+    for (let i = 0; i < 50 && !activePromptResolver; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(activePromptResolver, 'Mock ACP prompt should be active');
+    assert.equal(service.hasMappedAcpSession('coord-main-1'), true);
+    const acpId = service.sessionMappings.get('coord-main-1').acpSessionId;
+
+    // 1. Own coordinator MCP tools (direct + wrapped) get single-use allow_once even in Plan mode
+    assert.deepEqual(
+      await capturedPermCallback(
+        {
+          sessionId: acpId,
+          toolCall: { name: `mcp_${ownCoordSrv}_swarm`, kind: 'execute' },
+          options: SINGLE_ALLOW,
+        },
+        'p-1',
+        11,
+        service.client
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      await capturedPermCallback(
+        {
+          sessionId: acpId,
+          toolCall: {
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            args: { ServerName: ownCoordSrv, ToolName: 'swarm_wait' },
+          },
+          options: SINGLE_ALLOW,
+        },
+        'p-2',
+        11,
+        service.client
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+
+    // 1b. Never selects allow_always even for allowlisted coordinator tool
+    assert.deepEqual(
+      await capturedPermCallback(
+        {
+          sessionId: acpId,
+          toolCall: { name: `mcp_${ownCoordSrv}_swarm`, kind: 'execute' },
+          options: ONLY_ALWAYS,
+        },
+        'p-2b',
+        11,
+        service.client
+      ),
+      { outcome: 'cancelled' }
+    );
+
+    // 2. Foreign coordinator coord_* / bare coord / worker bridge_* / slash-syntax all HARD-DENIED
+    for (const [label, toolCall] of [
+      ['foreign coord direct', { name: `mcp_${otherCoordSrv}_swarm`, kind: 'read' }],
+      ['bare coord direct', { name: 'mcp_dsh_swarm_coord_swarm', kind: 'read' }],
+      ['slash coord direct', { name: `${otherCoordSrv}/swarm`, kind: 'read' }],
+      ['worker bridge direct', { name: `mcp_${workerBridgeSrv}_post_message`, kind: 'read' }],
+      [
+        'foreign coord wrapped',
+        { name: 'call_mcp_tool', kind: 'read', args: { ServerName: otherCoordSrv, ToolName: 'read_board' } },
+      ],
+      [
+        'worker bridge wrapped',
+        { name: 'call_mcp_tool', kind: 'read', args: { ServerName: workerBridgeSrv, ToolName: 'post_message' } },
+      ],
+    ]) {
+      const res = await capturedPermCallback(
+        { sessionId: acpId, toolCall, options: SINGLE_ALLOW },
+        `deny-${label}`,
+        11,
+        service.client
+      );
+      assert.deepEqual(res, { outcome: 'cancelled' }, `Main chat must hard-deny ${label}`);
+    }
+
+    // Finish turn 1
+    activePromptResolver();
+    activePromptResolver = null;
+    await turnPromise;
+
+    // Turn 2 with identical mcpServers reuses live session with ZERO resumeSession calls;
+    // when autoApproveToolNames is NOT attached, even ownCoordSrv is hard-denied under defaultMode:'auto'.
+    const turn2Promise = service.runChatTurn({
+      sessionId: 'coord-main-1',
+      cwd: process.cwd(),
+      modelId: 'gemini-4-neon-high',
+      planMode: false,
+      prompt: [{ type: 'text', text: 'second turn' }],
+      mcpServers,
+      autoApproveToolNames: null,
+    });
+    for (let i = 0; i < 50 && !activePromptResolver; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(newSessionCount, 1, 'Stable mcpServers must reuse live ACP session without newSession');
+    assert.equal(resumeSessionCount, 0, 'Stable mcpServers must reuse live ACP session without resumeSession');
+
+    assert.deepEqual(
+      await capturedPermCallback(
+        {
+          sessionId: acpId,
+          toolCall: { name: `mcp_${ownCoordSrv}_swarm`, kind: 'execute' },
+          options: SINGLE_ALLOW,
+        },
+        'p-unauth',
+        11,
+        service.client
+      ),
+      { outcome: 'cancelled' },
+      'Without per-turn autoApproveToolNames, dsh_swarm_coord_* must be hard-denied even in auto mode'
+    );
+    activePromptResolver();
+    activePromptResolver = null;
+    await turn2Promise;
+
+    // 3. Direct Worker turn MUST hard-deny any dsh_swarm_coord* call even under auto + full-access
+    const workerTurn = {
+      workerKey: 'worker-auto-1',
+      mode: 'auto',
+      accessMode: 'full-access',
+      cwd: process.cwd(),
+      resolvedWriteRoots: [process.cwd()],
+      autoApproveToolNames: (n) => n === `mcp_${workerBridgeSrv}_read_board`,
+      deniedActions: [],
+    };
+    for (const [name, toolCall] of [
+      [`mcp_${ownCoordSrv}_swarm`, { name: `mcp_${ownCoordSrv}_swarm`, kind: 'execute' }],
+      ['mcp_dsh_swarm_coord_swarm_wait', { name: 'mcp_dsh_swarm_coord_swarm_wait', kind: 'read' }],
+      [`${ownCoordSrv}/swarm`, { name: `${ownCoordSrv}/swarm`, kind: 'read' }],
+      [
+        'call_mcp_tool',
+        { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: ownCoordSrv, ToolName: 'swarm' } },
+      ],
+    ]) {
+      const decision = service._decideDirectTurnPermission(workerTurn, name, 'read', toolCall, SINGLE_ALLOW);
+      assert.deepEqual(decision, { outcome: 'cancelled' }, `Worker must never call coordinator bridge: ${name}`);
+    }
+    assert.equal(workerTurn.deniedActions.length, 4);
+
+    // 4. Tainted session reports hasMappedAcpSession === false
+    service._taintAcpSession(acpId, { dshSessionId: 'coord-main-1' });
+    assert.equal(service.hasMappedAcpSession('coord-main-1'), false);
+  } finally {
+    service.dispose();
+  }
+});

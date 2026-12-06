@@ -110,8 +110,8 @@ function matchesExactAutoApproveTool(matcher, toolName, toolCall) {
   return false;
 }
 
-const SWARM_BRIDGE_DIRECT_TOOL_RE = /^mcp_dsh_swarm_bridge(?:_|$)/i;
-const SWARM_BRIDGE_SERVER_NAME_RE = /^dsh_swarm_bridge(?:_|$)/i;
+const SWARM_BRIDGE_DIRECT_TOOL_RE = /^mcp_dsh_swarm_(?:bridge|coord)(?:_|$)/i;
+const SWARM_BRIDGE_SERVER_NAME_RE = /^dsh_swarm_(?:bridge|coord)(?:_|$)/i;
 const MCP_WRAPPER_SERVER_FIELDS = Object.freeze(['ServerName', 'serverName', 'server_name']);
 const MCP_WRAPPER_TOOL_FIELDS = Object.freeze(['ToolName', 'toolName', 'tool_name']);
 
@@ -208,8 +208,11 @@ function matchesReadOnlyMcpAllowlist(allowlist, toolName, toolCall) {
  */
 function isSwarmBridgeToolReference(toolName, toolCall) {
   if (typeof toolName !== 'string' || !toolName) return false;
-  if (SWARM_BRIDGE_DIRECT_TOOL_RE.test(toolName)) return true;
-  if (toolName !== 'call_mcp_tool') return false;
+  const clean = toolName.trim();
+  if (!clean) return false;
+  if (SWARM_BRIDGE_DIRECT_TOOL_RE.test(clean)) return true;
+  if (SWARM_BRIDGE_SERVER_NAME_RE.test(clean.split('/')[0].trim())) return true;
+  if (clean.toLowerCase() !== 'call_mcp_tool') return false;
   if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return false;
 
   for (const raw of [toolCall.args, toolCall.rawInput]) {
@@ -435,6 +438,9 @@ class AgyAcpService {
 
     // Interactive permission requests waiting for user click
     this.pendingPermissions = new Map();
+
+    // Generic per-turn extension providers for main chat turns (id -> fn)
+    this.chatTurnProviders = new Map();
   }
 
   _processSignature(cfg) {
@@ -474,6 +480,134 @@ class AgyAcpService {
   getSessionTitle(sessionId) {
     if (typeof sessionId !== 'string' || !sessionId) return '';
     return this.sessionTitles.get(sessionId) || '';
+  }
+
+  /**
+   * Register a generic per-turn extension provider for main DSH chat turns.
+   * Keeps `dsh-agy-acp` decoupled from any higher-level orchestration plugin:
+   * a provider may supply standard ACP `mcpServers`, a per-turn exact
+   * `autoApproveToolNames` matcher, an optional `acceptMessage(msg)` predicate
+   * for authorized event relays, an optional `promptPreamble`, and a `dispose()`
+   * hook guaranteed to run when the turn finishes or aborts.
+   */
+  registerChatTurnProvider(id, provider) {
+    if (typeof provider !== 'function') {
+      throw new Error('registerChatTurnProvider requires a provider function');
+    }
+    const key =
+      typeof id === 'string' && id.trim() ? id.trim() : `provider_${crypto.randomUUID()}`;
+    this.chatTurnProviders.set(key, provider);
+    return () => {
+      if (this.chatTurnProviders.get(key) === provider) {
+        this.chatTurnProviders.delete(key);
+      }
+    };
+  }
+
+  hasMappedAcpSession(dshSessionId) {
+    if (typeof dshSessionId !== 'string' || !dshSessionId) return false;
+    const mapped = this.sessionMappings.get(dshSessionId);
+    return Boolean(mapped?.acpSessionId && !this.taintedAcpSessions.has(mapped.acpSessionId));
+  }
+
+  hasActiveChatTurn(dshSessionId) {
+    if (typeof dshSessionId !== 'string' || !dshSessionId) return false;
+    return this.activeChatTurns.has(dshSessionId);
+  }
+
+  async resolveChatTurnExtensions(turnContext = {}) {
+    const mcpServers = [];
+    const seenServerNames = new Set();
+    const autoApproveMatchers = [];
+    const acceptPredicates = [];
+    const promptPreambles = [];
+    const disposers = [];
+    let disposed = false;
+
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      for (const fn of disposers) {
+        try {
+          fn();
+        } catch {
+          // ignore teardown errors
+        }
+      }
+      disposers.length = 0;
+    };
+
+    if (this.chatTurnProviders.size === 0) {
+      return {
+        mcpServers,
+        autoApproveToolNames: null,
+        acceptMessage: null,
+        promptPreambles,
+        dispose,
+      };
+    }
+
+    for (const [providerId, provider] of [...this.chatTurnProviders.entries()]) {
+      let ext = null;
+      try {
+        ext = await provider(turnContext);
+      } catch (err) {
+        this.logger?.warn?.(
+          `[dsh-agy-acp] chat turn provider "${providerId}" failed: ${redactSensitiveText(err?.message || String(err), { maxChars: 200 })}`
+        );
+        continue;
+      }
+      if (!ext || typeof ext !== 'object') continue;
+      if (typeof ext.dispose === 'function') {
+        disposers.push(ext.dispose);
+      }
+      if (Array.isArray(ext.mcpServers)) {
+        for (const srv of ext.mcpServers) {
+          if (!srv || typeof srv !== 'object' || typeof srv.name !== 'string' || !srv.name.trim()) {
+            continue;
+          }
+          const nameKey = srv.name.trim().toLowerCase();
+          if (seenServerNames.has(nameKey)) continue;
+          seenServerNames.add(nameKey);
+          mcpServers.push(srv);
+        }
+      }
+      if (ext.autoApproveToolNames) {
+        autoApproveMatchers.push(ext.autoApproveToolNames);
+      }
+      if (typeof ext.acceptMessage === 'function') {
+        acceptPredicates.push(ext.acceptMessage);
+      }
+      if (typeof ext.promptPreamble === 'string' && ext.promptPreamble.trim()) {
+        promptPreambles.push(ext.promptPreamble.trim());
+      }
+    }
+
+    const autoApproveToolNames =
+      autoApproveMatchers.length > 0
+        ? (toolName, toolCall) =>
+            autoApproveMatchers.some((m) => matchesExactAutoApproveTool(m, toolName, toolCall))
+        : null;
+
+    const acceptMessage =
+      acceptPredicates.length > 0
+        ? (msg) =>
+            acceptPredicates.some((fn) => {
+              try {
+                return fn(msg) === true;
+              } catch {
+                return false;
+              }
+            })
+        : null;
+
+    return {
+      mcpServers,
+      autoApproveToolNames,
+      acceptMessage,
+      promptPreambles,
+      dispose,
+    };
   }
 
   applyConfig(nextRawConfig) {
@@ -1170,7 +1304,19 @@ class AgyAcpService {
     const effectiveMode = activeChat.mode || this.config.defaultMode;
     const rec = this._ensureSessionRecord(dshSessionId);
 
-    // 4. Main chat turns never own a Swarm worker's `dsh_swarm_bridge*` MCP bridge: hard-deny
+    // 3b. Exact per-turn allowlisted bridge tools registered for THIS main chat turn
+    // (e.g., an attached coordinator MCP server). Only single-use allow options are accepted.
+    if (matchesExactAutoApproveTool(activeChat.autoApproveToolNames, toolName, toolCall)) {
+      const singleAllow = pickSingleUseAllowOption(options);
+      if (singleAllow) {
+        return { outcome: 'selected', optionId: singleAllow };
+      }
+      if (rec.lastTurn) rec.lastTurn.deniedCount = (rec.lastTurn.deniedCount || 0) + 1;
+      this._notifySession(dshSessionId);
+      return { outcome: 'cancelled' };
+    }
+
+    // 4. Unallowlisted `dsh_swarm_bridge*` / `dsh_swarm_coord*` MCP tools are ALWAYS hard-denied
     // even under `defaultMode: 'auto'` or read-only rules so shared-process Swarm bridges stay isolated.
     if (isSwarmBridgeToolReference(toolName, toolCall)) {
       if (rec.lastTurn) rec.lastTurn.deniedCount = (rec.lastTurn.deniedCount || 0) + 1;
@@ -1573,6 +1719,8 @@ class AgyAcpService {
     modelId,
     planMode = false,
     prompt,
+    mcpServers = [],
+    autoApproveToolNames = null,
     isolated = false,
     signal,
     onEvent,
@@ -1631,6 +1779,7 @@ class AgyAcpService {
         acpSessionId: null,
         mode: effectiveMode,
         isolated: false,
+        autoApproveToolNames: autoApproveToolNames || null,
       });
       this._notifySession(sessionId);
     }
@@ -1660,7 +1809,7 @@ class AgyAcpService {
         const acquired = await this._acquireSession(client, {
           existingAcpSessionId: mapped?.acpSessionId || null,
           cwd,
-          mcpServers: [],
+          mcpServers: Array.isArray(mcpServers) ? mcpServers : [],
           priorTainted,
         });
         acpSessionId = acquired.sessionId;
@@ -2472,6 +2621,7 @@ class AgyAcpService {
       }
     }
     this.watchers.clear();
+    this.chatTurnProviders.clear();
     if (this.activeQuotaChild) {
       try {
         this.activeQuotaChild.kill();

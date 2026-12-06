@@ -32,8 +32,7 @@ npm install dsh-agy-acp@0.2.0
    - `AgyAcpAdapter.stream()` **完全忽略** DSH 传入的 `options.system`、`options.tools`、`options.toolHistory` 以及 DSH `system` / `developer` / `tool` / `runtime-context` 消息；
    - **绝不** emit 会驱动 DSH 宿主工具执行器的 `tool-call` chunk；
    - 仅将当前轮最新用户消息与附件交给 `agy acp`，由 AGY 原生 loop 独立执行。
-3. **Swarm 合规协同**：向 `dsh-agy-swarm` 暴露 `ctx.agyAcp`（`normalizeModelSpec`、`peekModels`、`listModels`、`runDirectTurn`、`stopWorker`），通过官方 ACP `session/new` 的 `mcpServers` 注入标准 Stdio MCP Server，由官方 `agy acp` 完成全部协作轮次。
-   > **注意**：`agy-acp/*` 为合规 UI / 子代理通道，严格遵循 ToS 第 6(b) 条不向 AGY 暴露 DSH 原生工具（如 `swarm`、`post_message`、`swarm_wait`），因此**只能用作 Swarm Worker 队友，不能充当 Swarm 协调员主模型**。
+3. **Swarm 合规协同（支持主会话协调员 + 外部队友）**：向 `dsh-agy-swarm` 暴露 `ctx.agyAcp`（`normalizeModelSpec`、`peekModels`、`listModels`、`runDirectTurn`、`stopWorker`，以及通用的每轮扩展槽 `registerChatTurnProvider`）。无论主会话还是外部队友，均通过官方 ACP 标准 `mcpServers` 注入 Stdio MCP Server，由官方 `agy acp` 原生循环完成全部协作轮次，依然严格遵守 ToS 第 6(b) 条（绝不向 AGY 转发 DSH `options.system` / `options.tools` / `options.toolHistory`）。
 
 ## 配置项（全部支持 `.volatile()` 热更新）
 

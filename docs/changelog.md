@@ -1,5 +1,13 @@
 # 变更日志
 
+## [0.2.3] - 2026-12-06
+
+### 新增 · 通用主会话每轮扩展槽与双向桥隔离
+
+- **通用主会话每轮扩展契约（零业务耦合）**：`src/service.js` 新增 `registerChatTurnProvider(id, provider)`、`resolveChatTurnExtensions(turnContext)`、`hasMappedAcpSession(dshSessionId)` 与 `hasActiveChatTurn(dshSessionId)`；`runChatTurn` 支持按轮传入标准 ACP `mcpServers` 与精确 `autoApproveToolNames` 白名单；`src/adapter.js` 新增同会话并发重入前置短路保护（`_preparingChatSessions` + `hasActiveChatTurn`）、受控 `acceptMessage` 中继放行、可选 `promptPreambles` 拼接及全退出路径 `finally` `dispose()` 兜底，严格保持 Antigravity ToS 第 6 条（零转发 DSH `system` / `tools` / `toolHistory`）。
+- **双向 Swarm MCP 桥强隔离**：`src/protocol.js` 与 `src/service.js` 同步扩展桥前缀拦截覆盖 `dsh_swarm_bridge*` 与 `dsh_swarm_coord*`（含直连名、`<server>/<tool>` 斜杠形态与 `call_mcp_tool` 包装调用），主会话仅对本轮精确白名单单次放行 `allow_once`，未授权或跨会话/跨角色的桥调用一律硬拒绝。
+- **补齐回归测试**：`test/adapter.test.mjs` 与 `test/service.test.mjs` 新增纯内存扩展槽、ToS 6(b) 全量 6 类注入零泄漏、同会话并发重入防吊销与双向桥隔离单测。
+
 ## [0.2.2] - 2026-12-06
 
 ### 兼容性与只读权限增强 · 纯只读工具类型与精确只读 MCP 白名单

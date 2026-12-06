@@ -67,11 +67,19 @@ function getBaseAdapterClass() {
  * When `requireExplicitSource` is true (real DSH host history where messages carry
  * `source` metadata), ONLY explicit `source.kind === 'user'` is accepted.
  */
-function isGenuineUserMessage(msg, requireExplicitSource = false) {
+function isGenuineUserMessage(msg, requireExplicitSource = false, acceptMessage = null) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.role !== 'user') return false;
   if (msg.source && typeof msg.source === 'object') {
-    return msg.source.kind === 'user';
+    if (msg.source.kind === 'user') return true;
+    if (typeof acceptMessage === 'function') {
+      try {
+        return acceptMessage(msg) === true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
   if (requireExplicitSource) return false;
   return msg.source === undefined || msg.source === null;
@@ -435,7 +443,7 @@ async function extractBlocksFromUserMessage(msg, ctx, signal) {
  * - Stops immediately at the first matched genuine user message even if empty
  *   after `<system-reminder>` stripping.
  */
-async function extractLatestUserPromptBlocks(messages, ctx, signal) {
+async function extractLatestUserPromptBlocks(messages, ctx, signal, { acceptMessage = null } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) return [];
 
   const requireExplicitSource = messages.some(
@@ -448,7 +456,7 @@ async function extractLatestUserPromptBlocks(messages, ctx, signal) {
     if (msg.role === 'assistant' || msg.role === 'tool') {
       return [];
     }
-    if (!isGenuineUserMessage(msg, requireExplicitSource)) continue;
+    if (!isGenuineUserMessage(msg, requireExplicitSource, acceptMessage)) continue;
     return extractBlocksFromUserMessage(msg, ctx, signal);
   }
 
@@ -548,6 +556,7 @@ class AgyAcpAdapter extends BaseLlmAdapter {
     super();
     this.ctx = ctx;
     this.service = service;
+    this._preparingChatSessions = new Set();
   }
 
   _assertProvider(provider) {
@@ -655,238 +664,287 @@ class AgyAcpAdapter extends BaseLlmAdapter {
       return;
     }
 
-    const promptBlocks = await extractLatestUserPromptBlocks(
-      options.messages,
-      this.ctx,
-      options.signal
-    );
-    if (promptBlocks.length === 0) {
-      yield { type: 'finish', reason: { kind: 'stop' } };
+    // Guard against same-session concurrent re-entry BEFORE resolving chat turn extensions
+    // so a rejected duplicate turn can never revoke or delete an in-flight turn's grant/authFile.
+    if (
+      sessionId &&
+      (this._preparingChatSessions.has(sessionId) ||
+        (typeof this.service.hasActiveChatTurn === 'function' &&
+          this.service.hasActiveChatTurn(sessionId)))
+    ) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            message: `会话 "${sessionId}" 已有正在运行的 AGY ACP 轮次，请等待完成或先中断当前轮次。`,
+            code: 'ACP_TURN_IN_PROGRESS',
+          },
+        },
+      };
       return;
     }
 
-    const { cwd, planMode } = resolveSessionHostContext(this.ctx, sessionId);
-
-    const queue = new AsyncEventQueue();
-    const consumerAbort = new AbortController();
-    const onExternalAbort = () => consumerAbort.abort(options.signal.reason);
-    if (options.signal) {
-      if (options.signal.aborted) {
-        consumerAbort.abort(options.signal.reason);
-      } else if (typeof options.signal.addEventListener === 'function') {
-        options.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-
-    let turnSettled = false;
-    const turnPromise = this.service
-      .runChatTurn({
-        sessionId,
-        cwd,
-        modelId: resolvedModelId,
-        planMode,
-        prompt: promptBlocks,
-        isolated: !sessionId,
-        signal: consumerAbort.signal,
-        onEvent: (ev) => queue.push(ev),
-      })
-      .then((result) => {
-        turnSettled = true;
-        queue.push({ type: '__done__', result });
-        queue.close();
-      })
-      .catch((err) => {
-        turnSettled = true;
-        queue.push({ type: '__error__', error: err });
-        queue.close();
-      });
-
-    let blockIndex = -1;
-    let openBlockType = null;
-    let openBlockBuffer = '';
-    let emittedUsage = null;
-    let finished = false;
-    let sawVisibleText = false;
-
-    const closeOpenBlock = () => {
-      if (!openBlockType) return null;
-      const chunk = {
-        type: 'block-end',
-        index: blockIndex,
-        block: { type: openBlockType, text: openBlockBuffer },
-      };
-      openBlockType = null;
-      openBlockBuffer = '';
-      return chunk;
-    };
-
-    const appendReasoningLine = function* (line, { asListItem = false } = {}) {
-      if (openBlockType !== 'reasoning') {
-        const closing = closeOpenBlock();
-        if (closing) yield closing;
-        blockIndex += 1;
-        openBlockType = 'reasoning';
-        openBlockBuffer = '';
-        yield { type: 'block-start', index: blockIndex, blockType: 'reasoning' };
-      }
-      const body = asListItem ? `- ${line}` : line;
-      let prefix = '';
-      if (openBlockBuffer.length > 0) {
-        if (asListItem) {
-          if (!openBlockBuffer.endsWith('\n')) {
-            prefix = '\n\n';
-          } else if (!/(?:^|\n)- [^\n]*\n$/.test(openBlockBuffer)) {
-            prefix = '\n';
-          }
-        } else {
-          prefix = openBlockBuffer.endsWith('\n') ? '' : '\n\n';
-        }
-      }
-      const delta = `${prefix}${body}\n`;
-      openBlockBuffer += delta;
-      yield { type: 'reasoning-delta', index: blockIndex, text: delta };
-    };
-
+    if (sessionId) this._preparingChatSessions.add(sessionId);
+    let extensions = null;
     try {
-      while (true) {
-        const { value: ev, done } = await queue.next();
-        if (done) break;
+      const { cwd, planMode, agent } = resolveSessionHostContext(this.ctx, sessionId);
+      extensions =
+        sessionId && typeof this.service.resolveChatTurnExtensions === 'function'
+          ? await this.service.resolveChatTurnExtensions({
+              sessionId,
+              cwd,
+              planMode,
+              agent,
+              modelId: resolvedModelId,
+              messages: options.messages,
+            })
+          : null;
 
-        if (ev.type === 'context_reset') {
-          yield* appendReasoningLine(CONTEXT_RESET_NOTICE);
-          continue;
-        }
+      let promptBlocks = [];
+      promptBlocks = await extractLatestUserPromptBlocks(
+        options.messages,
+        this.ctx,
+        options.signal,
+        { acceptMessage: extensions?.acceptMessage || null }
+      );
+      if (promptBlocks.length === 0) {
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      if (Array.isArray(extensions?.promptPreambles) && extensions.promptPreambles.length > 0) {
+        promptBlocks = [
+          { type: 'text', text: extensions.promptPreambles.join('\n\n') },
+          ...promptBlocks,
+        ];
+      }
 
-        if (ev.type === 'thought') {
-          if (openBlockType !== 'reasoning') {
-            const closing = closeOpenBlock();
-            if (closing) yield closing;
-            blockIndex += 1;
-            openBlockType = 'reasoning';
-            openBlockBuffer = '';
-            yield { type: 'block-start', index: blockIndex, blockType: 'reasoning' };
-          }
-          const sep =
-            /(?:^|\n)- \[AGY Tool\][^\n]*\n$/.test(openBlockBuffer) && !ev.text.startsWith('\n')
-              ? '\n'
-              : '';
-          const delta = `${sep}${ev.text}`;
-          openBlockBuffer += delta;
-          yield { type: 'reasoning-delta', index: blockIndex, text: delta };
-          continue;
-        }
-
-        if (ev.type === 'tool_progress') {
-          yield* appendReasoningLine(ev.line, { asListItem: true });
-          continue;
-        }
-
-        if (ev.type === 'text') {
-          if (openBlockType !== 'text') {
-            const closing = closeOpenBlock();
-            if (closing) yield closing;
-            blockIndex += 1;
-            openBlockType = 'text';
-            openBlockBuffer = '';
-            yield { type: 'block-start', index: blockIndex, blockType: 'text' };
-          }
-          if (ev.text && ev.text.trim()) sawVisibleText = true;
-          openBlockBuffer += ev.text;
-          yield { type: 'text-delta', index: blockIndex, text: ev.text };
-          continue;
-        }
-
-        if (ev.type === 'usage' && ev.usage) {
-          emittedUsage = ev.usage;
-          continue;
-        }
-
-        if (ev.type === '__done__') {
-          if (!sawVisibleText && !ev.result?.cancelled && ev.result?.deniedCount > 0) {
-            const closing = closeOpenBlock();
-            if (closing) yield closing;
-            blockIndex += 1;
-            openBlockType = 'text';
-            const notice =
-              ev.result?.mode === 'plan'
-                ? '本轮有工具调用因当前处于 Plan 模式被拦截，Antigravity 已中止后续回复。可在右侧栏查看工具详情，或关闭 Plan 模式后重试。'
-                : '本轮有工具调用因权限被拒绝或超时未执行，Antigravity 已中止后续回复。可在右侧栏查看工具详情后重试。';
-            openBlockBuffer = notice;
-            yield { type: 'block-start', index: blockIndex, blockType: 'text' };
-            yield { type: 'text-delta', index: blockIndex, text: notice };
-            sawVisibleText = true;
-          }
-          const closing = closeOpenBlock();
-          if (closing) yield closing;
-          if (emittedUsage) {
-            yield {
-              type: 'usage',
-              usage: {
-                inputTokens: emittedUsage.inputTokens,
-                outputTokens: emittedUsage.outputTokens,
-                totalTokens: emittedUsage.totalTokens,
-                cacheReadTokens: emittedUsage.cacheReadTokens,
-                cacheWriteTokens: emittedUsage.cacheWriteTokens,
-                reasoningTokens: emittedUsage.reasoningTokens,
-              },
-            };
-          }
-          finished = true;
-          yield {
-            type: 'finish',
-            reason: mapStopReasonToFinishReason(ev.result?.stopReason, ev.result?.cancelled),
-          };
-          break;
-        }
-
-        if (ev.type === '__error__') {
-          const closing = closeOpenBlock();
-          if (closing) yield closing;
-          const err = ev.error;
-          const isAbort =
-            consumerAbort.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED';
-          const cleanMsg = redactSensitiveText(err?.message || String(err), { maxChars: 400 });
-          finished = true;
-          if (isAbort) {
-            yield {
-              type: 'finish',
-              reason: {
-                kind: 'aborted',
-                failure: {
-                  message: cleanMsg || 'Antigravity ACP turn aborted',
-                  code: 'ABORTED',
-                },
-              },
-            };
-          } else {
-            yield {
-              type: 'finish',
-              reason: {
-                kind: 'error',
-                failure: {
-                  message: cleanMsg || 'Antigravity ACP request failed',
-                  code: typeof err?.code === 'string' && err.code ? err.code : 'TRANSPORT',
-                },
-              },
-            };
-          }
-          break;
+      const queue = new AsyncEventQueue();
+      const consumerAbort = new AbortController();
+      const onExternalAbort = () => consumerAbort.abort(options.signal.reason);
+      if (options.signal) {
+        if (options.signal.aborted) {
+          consumerAbort.abort(options.signal.reason);
+        } else if (typeof options.signal.addEventListener === 'function') {
+          options.signal.addEventListener('abort', onExternalAbort, { once: true });
         }
       }
 
-      if (!finished) {
-        const closing = closeOpenBlock();
-        if (closing) yield closing;
-        yield { type: 'finish', reason: { kind: 'stop' } };
+      let turnSettled = false;
+      const turnPromise = this.service
+        .runChatTurn({
+          sessionId,
+          cwd,
+          modelId: resolvedModelId,
+          planMode,
+          prompt: promptBlocks,
+          mcpServers: extensions?.mcpServers || [],
+          autoApproveToolNames: extensions?.autoApproveToolNames || null,
+          isolated: !sessionId,
+          signal: consumerAbort.signal,
+          onEvent: (ev) => queue.push(ev),
+        })
+        .then((result) => {
+          turnSettled = true;
+          queue.push({ type: '__done__', result });
+          queue.close();
+        })
+        .catch((err) => {
+          turnSettled = true;
+          queue.push({ type: '__error__', error: err });
+          queue.close();
+        });
+
+      let blockIndex = -1;
+      let openBlockType = null;
+      let openBlockBuffer = '';
+      let emittedUsage = null;
+      let finished = false;
+      let sawVisibleText = false;
+
+      const closeOpenBlock = () => {
+        if (!openBlockType) return null;
+        const chunk = {
+          type: 'block-end',
+          index: blockIndex,
+          block: { type: openBlockType, text: openBlockBuffer },
+        };
+        openBlockType = null;
+        openBlockBuffer = '';
+        return chunk;
+      };
+
+      const appendReasoningLine = function* (line, { asListItem = false } = {}) {
+        if (openBlockType !== 'reasoning') {
+          const closing = closeOpenBlock();
+          if (closing) yield closing;
+          blockIndex += 1;
+          openBlockType = 'reasoning';
+          openBlockBuffer = '';
+          yield { type: 'block-start', index: blockIndex, blockType: 'reasoning' };
+        }
+        const body = asListItem ? `- ${line}` : line;
+        let prefix = '';
+        if (openBlockBuffer.length > 0) {
+          if (asListItem) {
+            if (!openBlockBuffer.endsWith('\n')) {
+              prefix = '\n\n';
+            } else if (!/(?:^|\n)- [^\n]*\n$/.test(openBlockBuffer)) {
+              prefix = '\n';
+            }
+          } else {
+            prefix = openBlockBuffer.endsWith('\n') ? '' : '\n\n';
+          }
+        }
+        const delta = `${prefix}${body}\n`;
+        openBlockBuffer += delta;
+        yield { type: 'reasoning-delta', index: blockIndex, text: delta };
+      };
+
+      try {
+        while (true) {
+          const { value: ev, done } = await queue.next();
+          if (done) break;
+
+          if (ev.type === 'context_reset') {
+            yield* appendReasoningLine(CONTEXT_RESET_NOTICE);
+            continue;
+          }
+
+          if (ev.type === 'thought') {
+            if (openBlockType !== 'reasoning') {
+              const closing = closeOpenBlock();
+              if (closing) yield closing;
+              blockIndex += 1;
+              openBlockType = 'reasoning';
+              openBlockBuffer = '';
+              yield { type: 'block-start', index: blockIndex, blockType: 'reasoning' };
+            }
+            const sep =
+              /(?:^|\n)- \[AGY Tool\][^\n]*\n$/.test(openBlockBuffer) && !ev.text.startsWith('\n')
+                ? '\n'
+                : '';
+            const delta = `${sep}${ev.text}`;
+            openBlockBuffer += delta;
+            yield { type: 'reasoning-delta', index: blockIndex, text: delta };
+            continue;
+          }
+
+          if (ev.type === 'tool_progress') {
+            yield* appendReasoningLine(ev.line, { asListItem: true });
+            continue;
+          }
+
+          if (ev.type === 'text') {
+            if (openBlockType !== 'text') {
+              const closing = closeOpenBlock();
+              if (closing) yield closing;
+              blockIndex += 1;
+              openBlockType = 'text';
+              openBlockBuffer = '';
+              yield { type: 'block-start', index: blockIndex, blockType: 'text' };
+            }
+            if (ev.text && ev.text.trim()) sawVisibleText = true;
+            openBlockBuffer += ev.text;
+            yield { type: 'text-delta', index: blockIndex, text: ev.text };
+            continue;
+          }
+
+          if (ev.type === 'usage' && ev.usage) {
+            emittedUsage = ev.usage;
+            continue;
+          }
+
+          if (ev.type === '__done__') {
+            if (!sawVisibleText && !ev.result?.cancelled && ev.result?.deniedCount > 0) {
+              const closing = closeOpenBlock();
+              if (closing) yield closing;
+              blockIndex += 1;
+              openBlockType = 'text';
+              const notice =
+                ev.result?.mode === 'plan'
+                  ? '本轮有工具调用因当前处于 Plan 模式被拦截，Antigravity 已中止后续回复。可在右侧栏查看工具详情，或关闭 Plan 模式后重试。'
+                  : '本轮有工具调用因权限被拒绝或超时未执行，Antigravity 已中止后续回复。可在右侧栏查看工具详情后重试。';
+              openBlockBuffer = notice;
+              yield { type: 'block-start', index: blockIndex, blockType: 'text' };
+              yield { type: 'text-delta', index: blockIndex, text: notice };
+              sawVisibleText = true;
+            }
+            const closing = closeOpenBlock();
+            if (closing) yield closing;
+            if (emittedUsage) {
+              yield {
+                type: 'usage',
+                usage: {
+                  inputTokens: emittedUsage.inputTokens,
+                  outputTokens: emittedUsage.outputTokens,
+                  totalTokens: emittedUsage.totalTokens,
+                  cacheReadTokens: emittedUsage.cacheReadTokens,
+                  cacheWriteTokens: emittedUsage.cacheWriteTokens,
+                  reasoningTokens: emittedUsage.reasoningTokens,
+                },
+              };
+            }
+            finished = true;
+            yield {
+              type: 'finish',
+              reason: mapStopReasonToFinishReason(ev.result?.stopReason, ev.result?.cancelled),
+            };
+            break;
+          }
+
+          if (ev.type === '__error__') {
+            const closing = closeOpenBlock();
+            if (closing) yield closing;
+            const err = ev.error;
+            const isAbort =
+              consumerAbort.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED';
+            const cleanMsg = redactSensitiveText(err?.message || String(err), { maxChars: 400 });
+            finished = true;
+            if (isAbort) {
+              yield {
+                type: 'finish',
+                reason: {
+                  kind: 'aborted',
+                  failure: {
+                    message: cleanMsg || 'Antigravity ACP turn aborted',
+                    code: 'ABORTED',
+                  },
+                },
+              };
+            } else {
+              yield {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: {
+                    message: cleanMsg || 'Antigravity ACP request failed',
+                    code: typeof err?.code === 'string' && err.code ? err.code : 'TRANSPORT',
+                  },
+                },
+              };
+            }
+            break;
+          }
+        }
+
+        if (!finished) {
+          const closing = closeOpenBlock();
+          if (closing) yield closing;
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        }
+      } finally {
+        if (!turnSettled) {
+          consumerAbort.abort(new Error('Stream consumer closed'));
+        }
+        if (options.signal && typeof options.signal.removeEventListener === 'function') {
+          options.signal.removeEventListener('abort', onExternalAbort);
+        }
+        await turnPromise.catch(() => {});
       }
     } finally {
-      if (!turnSettled) {
-        consumerAbort.abort(new Error('Stream consumer closed'));
-      }
-      if (options.signal && typeof options.signal.removeEventListener === 'function') {
-        options.signal.removeEventListener('abort', onExternalAbort);
-      }
-      await turnPromise.catch(() => {});
+      if (sessionId) this._preparingChatSessions.delete(sessionId);
+      extensions?.dispose?.();
     }
   }
 }
