@@ -295,18 +295,19 @@ function resolveSessionHostContext(ctx, sessionId) {
   return { cwd, planMode, agent };
 }
 
+// Use the same geometry and encoded byte limit for projection and ACP delivery.
 function buildImageRequestTarget(ref) {
   const w = ref?.width;
   const h = ref?.height;
-  if (Number.isSafeInteger(w) && w > 0 && Number.isSafeInteger(h) && h > 0) {
-    const scale = Math.min(1, 2048 / Math.max(w, h));
-    return {
-      width: Math.max(1, Math.round(w * scale)),
-      height: Math.max(1, Math.round(h * scale)),
-      maxBytes: MAX_IMAGE_BYTES,
-    };
-  }
-  return { width: 2048, height: 2048, maxBytes: MAX_IMAGE_BYTES };
+  const valid = Number.isSafeInteger(w) && w > 0 && Number.isSafeInteger(h) && h > 0;
+  const scale = valid ? Math.min(1, 2048 / Math.max(w, h)) : 1;
+  return {
+    width: valid ? Math.max(1, Math.round(w * scale)) : 2048,
+    height: valid ? Math.max(1, Math.round(h * scale)) : 2048,
+    maxImageBytes: MAX_IMAGE_BYTES,
+    imageTargetBytes: MAX_IMAGE_BYTES,
+    maxBytes: MAX_IMAGE_BYTES, // Compatibility with 0.2 attachment stores.
+  };
 }
 
 function isValidImageMime(mimeType) {
@@ -585,14 +586,7 @@ class AgyAcpAdapter extends BaseLlmAdapter {
 
   imageRequestTarget(provider, _model, image) {
     this._assertProvider(provider);
-    const width = Number.isFinite(image?.width) ? image.width : 2048;
-    const height = Number.isFinite(image?.height) ? image.height : 2048;
-    const rawBytes = Number.isFinite(image?.bytes) ? image.bytes : MAX_IMAGE_BYTES;
-    return {
-      width,
-      height,
-      maxBytes: Math.max(1, Math.min(rawBytes, MAX_IMAGE_BYTES)),
-    };
+    return buildImageRequestTarget(image);
   }
 
   async listModels(provider) {

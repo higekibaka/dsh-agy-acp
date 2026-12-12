@@ -7,7 +7,7 @@ DeepSeek Harness (DSH) 的合规 Google Antigravity ACP（路线 A）插件：�
 先安装并登录官方 `agy` CLI，确认 `agy acp` 可用。0.2.0 上线后，在 DSH Profile 项目中安装：
 
 ```sh
-npm install dsh-agy-acp@0.2.0
+npm install dsh-agy-acp@latest
 ```
 
 将 `dsh-agy-acp` 加入该 Profile 的 bundle 列表。npm 上的 0.1.x 是不兼容的旧架构，配置和数据不能迁移。详见[变更日志](./docs/changelog.md)。
@@ -23,6 +23,10 @@ npm install dsh-agy-acp@0.2.0
   - **上下文窗口占用归一**：多跳工具循环结束时，右侧栏 `usage` 与 `lastTurn.usage` 精确保留整轮真实累计计费消耗；上报给 DSH 宿主单条消息的 `type: 'usage'` 在已知本轮 `contextUsed` 且累计 prompt 输入大于 `contextUsed` 时，按原比例归一缩放 `inputTokens` / `cacheReadTokens` / `cacheWriteTokens` 使三者之和等于 `contextUsed`（`totalTokens` 同步自洽），避免 DSH 主输入框上下文进度条误判为 100% 满载。
   - 辅助调用（如 DSH 会话标题生成，带 `options.purpose`）**绝不启动 AGY 轮次**：仅 `/title` 类用途返回已缓存的 `session_info_update.title`，其余用途直接返回空 `stop`，绝不污染主会话上下文与工具时间线。
 - **断线无感续连**：持久化 DSH `sessionId ↔ acpSessionId` 映射；进程意外退出或重启后优先经 `session/resume`（零历史重放）恢复会话，必要时自动回退 `session/new`。
+
+## 图片附件
+
+图片投影和实际传给 AGY 的预览使用同一份参数：长边最多 2048 像素，不放大小图，单图编码上限 1 MiB。兼容 DSH 0.3 RC1 与旧版附件字段。仍只通过宿主附件服务读取；读取失败时保留文字占位，不直接读盘。
 
 ## Antigravity ToS 第 6 条合规边界
 

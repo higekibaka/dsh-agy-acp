@@ -35,6 +35,7 @@ function createTestHarness({
   const sessionsById = new Map([
     ['dsh-sess-1', { id: 'dsh-sess-1', session: { id: 'dsh-sess-1' } }],
   ]);
+  const imageTargets = [];
 
   const ctx = {
     get(name) {
@@ -55,10 +56,13 @@ function createTestHarness({
       }
       if (name === 'attachments') {
         return {
-          readImageRequest: async (ref, target) => ({
-            mediaType: ref.mimeType || 'image/jpeg',
-            data: Buffer.from(`req-img:${ref.id}:${target.width}x${target.height}`),
-          }),
+          readImageRequest: async (ref, target) => {
+            imageTargets.push({ ref, target });
+            return {
+              mediaType: ref.mimeType || 'image/jpeg',
+              data: Buffer.from(`req-img:${ref.id}:${target.width}x${target.height}`),
+            };
+          },
         };
       }
       if (name === 'llm') {
@@ -71,7 +75,7 @@ function createTestHarness({
   };
 
   const adapter = createAgyAcpAdapter(ctx, service);
-  return { service, adapter, ctx };
+  return { service, adapter, ctx, imageTargets };
 }
 
 async function collectChunks(iterable) {
@@ -82,8 +86,32 @@ async function collectChunks(iterable) {
   return chunks;
 }
 
+// Reject malformed requests before returning any bytes, just like the RC1 store.
+function assertRc1ImageTarget(target, label = 'image target') {
+  for (const key of ['width', 'height', 'maxImageBytes', 'imageTargetBytes']) {
+    assert.ok(Number.isSafeInteger(target[key]) && target[key] > 0, `${label}.${key} must be a positive safe integer`);
+  }
+  assert.ok(target.imageTargetBytes <= target.maxImageBytes);
+  assert.ok(target.maxImageBytes <= 1024 * 1024);
+}
+
+function createStrictRc1Attachments(seen) {
+  return {
+    get(name) {
+      if (name !== 'attachments') return undefined;
+      return {
+        readImageRequest: async (ref, target) => {
+          seen.push(target);
+          assertRc1ImageTarget(target);
+          return { mediaType: ref.mimeType || 'image/png', data: Buffer.from(`strict:${ref.id}`) };
+        },
+      };
+    },
+  };
+}
+
 test('@spawn Route A ToS 6(b) strict whitelist: rejects all 6 harness source.kind injections after real user turn & strips system-reminder', async () => {
-  const { service, adapter } = createTestHarness({ cwd: 'O:\\AI\\proj-a', planActive: false });
+  const { service, adapter, imageTargets } = createTestHarness({ cwd: 'O:\\AI\\proj-a', planActive: false });
   try {
     const prepared = await adapter.prepareCall(PROVIDER_ID, 'gemini-4-hydrogen-low');
     assert.equal(prepared.model.provider, PROVIDER_ID);
@@ -147,6 +175,9 @@ test('@spawn Route A ToS 6(b) strict whitelist: rejects all 6 harness source.kin
       Buffer.from(echoed.prompt[1].data, 'base64').toString('utf8'),
       'req-img:img-1:2048x1024'
     );
+    // The streaming path hands the same RC1 caps to attachments.readImageRequest.
+    assert.equal(imageTargets.length, 1);
+    assertRc1ImageTarget(imageTargets[0].target, 'stream image target');
     // Real DSH ctx.llm.fileRequestText API
     assert.deepEqual(echoed.prompt[2], { type: 'text', text: '[DSH File Handle: notes.md (128B)]' });
 
@@ -290,6 +321,62 @@ test('resolveImageBlockToAcp NEVER reads local disk directly and enforces MIME +
   assert.match(blocks[2].text, /omitted/);
   assert.equal(blocks[3].type, 'image');
   assert.equal(blocks[3].mimeType, 'image/webp');
+});
+test('RC1 attachment reads retain images across geometry edge cases', async () => {
+  const seen = [];
+  const ctx = createStrictRc1Attachments(seen);
+
+  const cases = [
+    { ref: { id: 'landscape', mimeType: 'image/png', width: 4096, height: 2048 }, width: 2048, height: 1024 },
+    { ref: { id: 'portrait', mimeType: 'image/webp', width: 1000, height: 4000 }, width: 512, height: 2048 },
+    { ref: { id: 'extreme', mimeType: 'image/jpeg', width: 10000, height: 400 }, width: 2048, height: 82 },
+    { ref: { id: 'tiny', mimeType: 'image/png', width: 1, height: 1 }, width: 1, height: 1 },
+    { ref: { id: 'exact', mimeType: 'image/png', width: 2048, height: 2048 }, width: 2048, height: 2048 },
+    { ref: { id: 'no-geometry', mimeType: 'image/png' }, width: 2048, height: 2048 },
+    { ref: { id: 'nan-geometry', mimeType: 'image/png', width: Number.NaN, height: Number.NaN }, width: 2048, height: 2048 },
+    { ref: { id: 'zero-geometry', mimeType: 'image/png', width: 0, height: -8 }, width: 2048, height: 2048 },
+    { ref: { id: 'float-geometry', mimeType: 'image/png', width: 10.5, height: 4.5 }, width: 2048, height: 2048 },
+  ];
+
+  for (const item of cases) {
+    const blocks = await extractLatestUserPromptBlocks(
+      [{ role: 'user', content: [{ type: 'image', attachment: item.ref }] }],
+      ctx
+    );
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].type, 'image', item.ref.id + ': the image must reach AGY, never the placeholder text');
+    assert.equal(Buffer.from(blocks[0].data, 'base64').toString('utf8'), 'strict:' + item.ref.id);
+  }
+
+  assert.equal(seen.length, cases.length);
+  cases.forEach((item, index) => {
+    const target = seen[index];
+    assertRc1ImageTarget(target, item.ref.id);
+    assert.equal(target.width, item.width, item.ref.id + ': width');
+    assert.equal(target.height, item.height, item.ref.id + ': height');
+    assert.equal(target.maxImageBytes, 1024 * 1024, item.ref.id + ': hard cap keeps the plugin 1 MiB limit');
+    assert.equal(target.imageTargetBytes, target.maxImageBytes);
+    assert.equal(target.maxBytes, target.maxImageBytes, item.ref.id + ': legacy alias mirrors the hard cap');
+  });
+});
+
+test('image projection matches the exact target used to read an ACP attachment', async () => {
+  const { service, adapter } = createTestHarness();
+  try {
+    const seen = [];
+    const ctx = createStrictRc1Attachments(seen);
+    for (const bytes of [1, 300000, 5 * 1024 * 1024, NaN, undefined]) {
+      const ref = { id: 'portrait', width: 1600, height: 3200, bytes };
+      const target = adapter.imageRequestTarget(PROVIDER_ID, 'gemini-4-neon-high', ref);
+      const blocks = await extractLatestUserPromptBlocks([{ role: 'user', content: [{ type: 'image', attachment: ref }] }], ctx);
+      assert.equal(blocks[0].type, 'image');
+      assert.deepEqual(target, seen.pop());
+      assert.deepEqual([target.width, target.height], [1024, 2048]);
+    }
+    assert.throws(() => adapter.imageRequestTarget('other-provider', 'gemini-4-neon-high', {}), /Unknown Antigravity ACP provider/);
+  } finally {
+    service.dispose();
+  }
 });
 
 test('@spawn AgyAcpAdapter never emits tool-call chunks, defaults showToolProgressInReasoning to false, and allows opt-in toggle', async () => {
@@ -681,7 +768,13 @@ test('AgyAcpAdapter explicitly implements all 7 host LlmAdapter methods even wit
         height: 1080,
         bytes: 5 * 1024 * 1024,
       }),
-      { width: 1920, height: 1080, maxBytes: 1024 * 1024 }
+      {
+        width: 1920,
+        height: 1080,
+        maxImageBytes: 1024 * 1024,
+        imageTargetBytes: 1024 * 1024,
+        maxBytes: 1024 * 1024,
+      }
     );
     assert.throws(() => adapter.providerRetryPolicy('other-provider'), /Unknown Antigravity ACP provider/);
   } finally {
