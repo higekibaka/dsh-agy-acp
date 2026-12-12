@@ -1,5 +1,13 @@
 # 变更日志
 
+## [0.2.5] - 2026-12-12
+
+### 安全与测试加固 · `kb_inspect` 参数级只读闸门与沙盒/子进程测试分流
+
+- **`readOnlyMcpTools` 新增 `kb_inspect` 参数级守卫**：`src/service.js` 在 `matchesReadOnlyMcpAllowlist` 及主会话 / Swarm 后台权限判官处同步引入 `isKbInspectArgsReadOnly` 与 `isBlockedKbInspectWriteCall`：当命中 `kb_inspect`（含 `call_mcp_tool` 包装、`mcp_<server>_kb_inspect`、`<server>/kb_inspect` 与直连 `kb_inspect`）且 `mode === 'sync'`（大小写不敏感）而未严格传入布尔值 `dry_run: true` 时一律拦截（即使 ACP 上报只读 `toolKind` 亦拒绝自动放行），同时继续放行 `stats` / `context` / `relations` / `trace` 与 `sync` + `dry_run: true`；对缺失参数、畸形 JSON 或 `args`/`rawInput` 双源冲突严格 fail-closed。
+- **拆分 `test:sandbox` 与 `test:spawn` 测试脚本**：`package.json` 新增 `npm run test:sandbox`（零 `child_process.spawn` 纯内存单测）与 `npm run test:spawn`（真实子进程集成测试），`npm test` 保持运行全量套件。
+- **补齐 Swarm 后台成员权限文档**：`README.md` 新增「后台成员的权限（Swarm 协同）」小节，完整说明父会话有效权限与 `agy_mode` 映射、逐轮权限收紧边界、后台裁决矩阵（`plan` / `default` / `accept-edits` / `auto` 与 `autoApproveReadOnly`）、`readOnlyMcpTools` 与 `kb_inspect` 参数守卫以及单次批准项要求。
+
 ## [0.2.4] - 2026-12-06
 
 ### 优化与修复 · 思考与工具展示分家、轮尾可折叠只读工具卡片与上下文占用归一

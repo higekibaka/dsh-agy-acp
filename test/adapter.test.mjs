@@ -82,7 +82,7 @@ async function collectChunks(iterable) {
   return chunks;
 }
 
-test('Route A ToS 6(b) strict whitelist: rejects all 6 harness source.kind injections after real user turn & strips system-reminder', async () => {
+test('@spawn Route A ToS 6(b) strict whitelist: rejects all 6 harness source.kind injections after real user turn & strips system-reminder', async () => {
   const { service, adapter } = createTestHarness({ cwd: 'O:\\AI\\proj-a', planActive: false });
   try {
     const prepared = await adapter.prepareCall(PROVIDER_ID, 'gemini-4-hydrogen-low');
@@ -292,7 +292,7 @@ test('resolveImageBlockToAcp NEVER reads local disk directly and enforces MIME +
   assert.equal(blocks[3].mimeType, 'image/webp');
 });
 
-test('AgyAcpAdapter never emits tool-call chunks, defaults showToolProgressInReasoning to false, and allows opt-in toggle', async () => {
+test('@spawn AgyAcpAdapter never emits tool-call chunks, defaults showToolProgressInReasoning to false, and allows opt-in toggle', async () => {
   const { service, adapter } = createTestHarness();
   try {
     // Default config keeps reasoning stream clean (showToolProgressInReasoning === false)
@@ -376,7 +376,7 @@ test('AgyAcpAdapter never emits tool-call chunks, defaults showToolProgressInRea
   }
 });
 
-test('Multi-hop tool loop scales host usage prompt tokens to contextUsed while preserving true billing totals in sidebar snapshot', async () => {
+test('@spawn Multi-hop tool loop scales host usage prompt tokens to contextUsed while preserving true billing totals in sidebar snapshot', async () => {
   const { service, adapter } = createTestHarness();
   try {
     const chunks = await collectChunks(
@@ -464,7 +464,7 @@ test('Multi-hop tool loop scales host usage prompt tokens to contextUsed while p
   }
 });
 
-test('Auxiliary options.purpose never launches AGY: returns cached session_info_update title or empty stop', async () => {
+test('@spawn Auxiliary options.purpose never launches AGY: returns cached session_info_update title or empty stop', async () => {
   const { service, adapter } = createTestHarness();
   try {
     // 1. Before any title update, auxiliary call returns empty stop without spawning AGY
@@ -522,7 +522,7 @@ test('Auxiliary options.purpose never launches AGY: returns cached session_info_
   }
 });
 
-test('planMode strict 3-state fails CLOSED on unknown/null/empty/undefined/unknown-mode shapes', async () => {
+test('@spawn planMode strict 3-state fails CLOSED on unknown/null/empty/undefined/unknown-mode shapes', async () => {
   for (const badState of [null, undefined, {}, { active: undefined }, { mode: 'mystery' }, { unknownKey: 123 }, 'plan']) {
     const h = createTestHarness({
       config: { defaultMode: 'auto' },
@@ -545,7 +545,7 @@ test('planMode strict 3-state fails CLOSED on unknown/null/empty/undefined/unkno
   }
 });
 
-test('planMode reads pm.get(agent) (.pending/.selected/.active) and fails CLOSED to plan on error', async () => {
+test('@spawn planMode reads pm.get(agent) (.pending/.selected/.active) and fails CLOSED to plan on error', async () => {
   // Pending state -> forces plan
   const h1 = createTestHarness({
     config: { defaultMode: 'auto' },
@@ -596,7 +596,7 @@ test('planMode reads pm.get(agent) (.pending/.selected/.active) and fails CLOSED
   }
 });
 
-test('Resume failure emits contextReset notice in reasoning-delta; stopReason maps max_tokens, refusal, and abort', async () => {
+test('@spawn Resume failure emits contextReset notice in reasoning-delta; stopReason maps max_tokens, refusal, and abort', async () => {
   const { service, adapter } = createTestHarness();
   try {
     // Seed unresumable session mapping
@@ -728,7 +728,7 @@ test('Cordis 4 non-injected property guard: ctx.get() returning undefined never 
   assert.equal(resolved.planMode, false);
 });
 
-test('readHostPlanMode falls back to sessionProjections when planMode is isolated (DSH desktop matrix)', async () => {
+test('@spawn readHostPlanMode falls back to sessionProjections when planMode is isolated (DSH desktop matrix)', async () => {
   const sessionObj = { id: 'desktop-sess-1' };
   const agentBase = { id: 'desktop-sess-1', session: sessionObj };
 

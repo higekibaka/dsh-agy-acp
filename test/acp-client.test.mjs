@@ -19,7 +19,7 @@ function createMockClient(overrides = {}) {
   });
 }
 
-test('AcpClient initializes, creates session, switches model/mode, streams updates and usage', async () => {
+test('@spawn AcpClient initializes, creates session, switches model/mode, streams updates and usage', async () => {
   const client = createMockClient();
   try {
     const init = await client.ensureReady();
@@ -79,7 +79,7 @@ test('AcpClient initializes, creates session, switches model/mode, streams updat
   }
 });
 
-test('AcpClient preserves string id on session/request_permission for both selected and cancelled outcomes', async () => {
+test('@spawn AcpClient preserves string id on session/request_permission for both selected and cancelled outcomes', async () => {
   const seenIds = [];
   let nextDecision = { outcome: 'selected', optionId: 'allow' };
   const client = createMockClient({
@@ -123,7 +123,7 @@ test('AcpClient preserves string id on session/request_permission for both selec
   }
 });
 
-test('AcpClient sends session/cancel notification on AbortSignal and resolves cancelled', async () => {
+test('@spawn AcpClient sends session/cancel notification on AbortSignal and resolves cancelled', async () => {
   const client = createMockClient();
   try {
     const { sessionId } = await client.newSession({ cwd: process.cwd(), mcpServers: [] });
@@ -141,7 +141,7 @@ test('AcpClient sends session/cancel notification on AbortSignal and resolves ca
   }
 });
 
-test('AcpClient recovers from unexpected child crash and resumes session cleanly', async () => {
+test('@spawn AcpClient recovers from unexpected child crash and resumes session cleanly', async () => {
   const exits = [];
   const client = createMockClient();
   client.onExit((info) => exits.push(info));
@@ -187,7 +187,7 @@ test('AcpClient recovers from unexpected child crash and resumes session cleanly
   }
 });
 
-test('AcpClient uses activity-based idle timeout (resets on session/update, times out when truly idle)', async () => {
+test('@spawn AcpClient uses activity-based idle timeout (resets on session/update, times out when truly idle)', async () => {
   const client = createMockClient();
   try {
     const { sessionId } = await client.newSession({ cwd: process.cwd(), mcpServers: [] });
@@ -214,7 +214,7 @@ test('AcpClient uses activity-based idle timeout (resets on session/update, time
   }
 });
 
-test('AcpClient enforces stdout line buffer cap, redacts chunk-split stderr secrets, and guards stdin errors', async () => {
+test('@spawn AcpClient enforces stdout line buffer cap, redacts chunk-split stderr secrets, and guards stdin errors', async () => {
   const client1 = createMockClient({ maxStdoutLineBytes: 4096 });
   try {
     const { sessionId } = await client1.newSession({ cwd: process.cwd(), mcpServers: [] });

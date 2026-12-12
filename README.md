@@ -49,6 +49,40 @@ npm install dsh-agy-acp@0.2.0
 | `permissionTimeoutMs` | `number` | `300000` | 交互式权限审批等待超时（ms），超时自动回 `cancelled` 防止挂起 |
 | `requestTimeoutMs` | `number` | `600000` | 单轮 ACP 活动空闲超时（ms；收到 `session/update` 自动续期，审批等待期间暂停）。若 AGY 需要执行超过 10 分钟且无输出的静默构建命令，可在设置页调高（最高 1 小时 / `3600000`） |
 
+## 后台成员的权限（Swarm 协同）
+
+主会话与 Swarm 后台成员的审批路径不同。交互式主会话可按配置请求用户审批；后台成员**不会等待用户点选**，凡不符合自动批准条件的请求均直接拒绝（返回 `cancelled`）。以下说明的是**当 AGY 发起 `session/request_permission` 时，后台成员能否获得批准**，不是对工具可用性、操作系统隔离或命令执行结果的保证。
+
+### 父会话有效权限与成员模式
+
+| 派单时适用的父会话有效权限 | 省略 `agy_mode` | 显式指定时的限制 |
+| --- | --- | --- |
+| 开启 Plan，或沙盒为 `read-only` | `plan` | `default` 也收紧为 `plan`；拒绝 `accept-edits`、`auto` |
+| `workspace-write`，未开启 Plan | `accept-edits` | 拒绝 `auto`；`default` 保留为 `default`；普通 `edit` 须能核实全部目标位于成员工作目录内 |
+| `danger-full-access`，未开启 Plan | `accept-edits` | 四种模式均可选；完全访问不等于自动采用 `auto` |
+
+- **有效权限与失败闭环**：经 ACP 协调员桥派单时，取调用方当前策略与授权快照中更严格者；无法解析父沙盒策略时直接拒绝派单。`action:"model"` 省略 `agy_mode` 时保留成员原有模式，不按新建成员的省略规则重算。
+- **逐轮核对边界**：每轮派发前会尝试读取在线协调员当前策略，并与成员已保存权限取更严格者（只收紧、不提权，不改写持久化上限）。① 权限在每轮派发前确定，不会中途撤权；② 协调员未加载时沿用已保存权限（查询协调员对象抛错时 fail-closed 降为 `plan`；协调员在线但沙盒策略解析失败时拒绝启动该轮）；③ 非协调员原生成员派单时按调用方权限校验，后续轮次核对在线协调员策略；④ 原先保存为可写的成员临时收紧后，协调员权限放宽可在下轮恢复至原上限，仅持久化本来就是 `plan` 的成员不会自行变为可写（`status.agy_mode` 展示保存值，当轮提示词与实际审批按收紧后有效模式执行）。
+
+### 后台请求裁决矩阵
+
+前提：请求属于有效活动轮次且提供合格的单次批准项，且未命中专属桥或只读 MCP 分类。
+
+| 有效模式与访问级别 | 普通只读（`read`/`search`/`fetch`） | 普通 `edit` | 普通 `execute` | 其他类型（`delete`/`move`/`think`/`other`） |
+| --- | --- | --- | --- | --- |
+| `plan` / `read-only` | 开启只读自动批准时批准 | 拒绝（含报告与日志） | 拒绝 | 拒绝 |
+| `default` / 任意可写访问 | 开启只读自动批准时批准 | 拒绝 | 拒绝 | 拒绝 |
+| `accept-edits` / `workspace-write` | 开启只读自动批准时批准 | 批准（至少 1 个可识别目标且全在成员工作目录内） | 拒绝 | 拒绝 |
+| `accept-edits` / `danger-full-access` | 批准（不依赖只读开关） | 批准（**不检查**工作目录路径） | 拒绝 | 拒绝 |
+| `auto` / `danger-full-access`（仅限完全访问且未开启 Plan） | 批准（不依赖只读开关） | 批准（**不检查**工作目录路径） | 批准 | 批准 |
+
+> `autoApproveReadOnly` 默认开启；关闭时，`plan`、`default` 与 `workspace-write` 下的 `accept-edits` 不再自动批准普通只读请求。`danger-full-access` 下的 `accept-edits` 与 `auto` 按模式规则批准，不依赖该开关。
+
+- **省略模式 ≠ 显式 `default`**：需要只读保证请明确传 `plan`（`default` 在可写父会话下虽同样在后台拒绝写与执行，但不强制切入 AGY 的 `plan` 模式）。不要为写报告或跑一次测试就把成员切到 `auto`。
+- **按工具类型判断**：在非 `auto` 模式下，终端列目录命令（如 `ls` / `Get-ChildItem`）仍按 `execute` 拒绝，优先用内置读取/搜索工具；`accept-edits` 仅涵盖精确的 `edit` 类型，不自动涵盖 `delete`/`move`。
+- **看板与外部 MCP 分开判断**：本成员专属桥（`dsh_swarm_bridge_<id>`）的 `read_board` / `post_message` 优先精确匹配，`plan` 也能汇报；其他成员桥或协调员桥即使在 `auto` 下也一律硬拒。其余工具按 ACP 上报的 `read`/`search`/`fetch` **或** `readOnlyMcpTools` 精确名单认定为只读，并非要求同时满足。`call_mcp_tool` 的目标缺失、格式错误或双源冲突时，即使标为 `read` 也不自动按只读批准。名单不对一般 MCP 做通用业务参数审查；当前仅对 `kb_inspect` 内置参数级守卫（仅 `stats`/`context`/`relations`/`trace`，或 `sync` 且严格布尔 `dry_run: true`）。`auto` 在完全访问下除未授权 Swarm 桥与单次批准项要求外，不再套用只读名单和工作区路径检查。
+- **单次批准项要求**：后台仅接受 `kind === "allow_once"`（或无 `kind` 的旧格式 `optionId === "allow"`），绝不自动选择 `allow_always`；缺少合格选项时一律拒绝。实际执行结果仍以退出码和实际产物为准。
+
 ## 本地校验与测试
 
 ```powershell
@@ -57,6 +91,10 @@ npm run check
 
 # 离线确定性单元测试（Windows 受限沙盒须加 --test-isolation=none）
 node --test --test-isolation=none test/acp-client.test.mjs test/adapter.test.mjs test/service.test.mjs test/client.test.mjs
+
+# 分别运行纯内存测试和子进程集成测试
+npm run test:sandbox
+npm run test:spawn
 
 # Linux CI
 npm run test:ci

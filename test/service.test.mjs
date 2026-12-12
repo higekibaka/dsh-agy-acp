@@ -6,7 +6,12 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const plugin = require('../index.js');
-const { AgyAcpService, matchesReadOnlyMcpAllowlist } = require('../src/service.js');
+const {
+  AgyAcpService,
+  matchesReadOnlyMcpAllowlist,
+  isKbInspectArgsReadOnly,
+  isBlockedKbInspectWriteCall,
+} = require('../src/service.js');
 const {
   ACP_CONFIG_DEFAULTS,
   ACP_METHODS,
@@ -105,7 +110,7 @@ test('normalizeModelSpec supports agy-acp/*, agy/*, aliases, and rejects foreign
   }
 });
 
-test('peekModels is sync zero-subprocess and listModels({ probe: true }) probes mock ACP catalog', async () => {
+test('@spawn peekModels is sync zero-subprocess and listModels({ probe: true }) probes mock ACP catalog', async () => {
   const service = createService();
   try {
     const before = service.peekModels();
@@ -121,7 +126,7 @@ test('peekModels is sync zero-subprocess and listModels({ probe: true }) probes 
   }
 });
 
-test('Interactive permission flow: fullCommand untruncated+redacted, diffTruncated flagged, autoApproveReadOnly works', async () => {
+test('@spawn Interactive permission flow: fullCommand untruncated+redacted, diffTruncated flagged, autoApproveReadOnly works', async () => {
   const service = createService({ autoApproveReadOnly: true });
   try {
     // 1. Read permission is auto-approved
@@ -190,7 +195,7 @@ test('Interactive permission flow: fullCommand untruncated+redacted, diffTruncat
   }
 });
 
-test('Interactive permission rejection, invalid optionId, timeout cleanup, and session/resume fallback', async () => {
+test('@spawn Interactive permission rejection, invalid optionId, timeout cleanup, and session/resume fallback', async () => {
   const service = createService({ autoApproveReadOnly: true });
   try {
     service.sessionMappings.set('sess-fallback', {
@@ -260,7 +265,7 @@ test('Interactive permission rejection, invalid optionId, timeout cleanup, and s
   }
 });
 
-test('Same-session and same-worker mutual exclusion rejects concurrent turns cleanly', async () => {
+test('@spawn Same-session and same-worker mutual exclusion rejects concurrent turns cleanly', async () => {
   const service = createService();
   try {
     const turn1 = service.runChatTurn({
@@ -309,7 +314,7 @@ test('Same-session and same-worker mutual exclusion rejects concurrent turns cle
   }
 });
 
-test('Swarm runDirectTurn writes workerKey snapshot, emits fixed thinking activity, returns resumed flag, and reuses live mcpServers session', async () => {
+test('@spawn Swarm runDirectTurn writes workerKey snapshot, emits fixed thinking activity, returns resumed flag, and reuses live mcpServers session', async () => {
   const service = createService();
   try {
     const mcpServers = [
@@ -414,7 +419,7 @@ test('Swarm runDirectTurn writes workerKey snapshot, emits fixed thinking activi
   }
 });
 
-test('Persisted session mapping resumes across restart and LRU cap bounds inactive sessions', async () => {
+test('@spawn Persisted session mapping resumes across restart and LRU cap bounds inactive sessions', async () => {
   const store = new Map();
   const table = {
     entries: () => store.entries(),
@@ -578,7 +583,7 @@ test('index.js apply() wires ctx.agyAcp, llm adapter, typert remote service, set
   }
 });
 
-test('Astra P0-4/P0-5/P0-6/P0-7/P1-10: sandbox enforcement, plan hard-deny, no allow_always, tainted session, and non-end_turn failure', async () => {
+test('@spawn Astra P0-4/P0-5/P0-6/P0-7/P1-10: sandbox enforcement, plan hard-deny, no allow_always, tainted session, and non-end_turn failure', async () => {
   const service = createService({ autoApproveReadOnly: true });
   try {
     // 1. Refuse mode='auto' under workspace-write or read-only
@@ -723,7 +728,7 @@ test('Astra P0-4/P0-5/P0-6/P0-7/P1-10: sandbox enforcement, plan hard-deny, no a
   }
 });
 
-test('usage_update populates contextUsed/contextSize, accumulates totalTokens/cacheWrite/totalDurationMs, and normalizes /O:/ tool titles', async () => {
+test('@spawn usage_update populates contextUsed/contextSize, accumulates totalTokens/cacheWrite/totalDurationMs, and normalizes /O:/ tool titles', async () => {
   const service = createService();
   try {
     await service.runChatTurn({
@@ -1126,7 +1131,7 @@ test('任务 2：plan 模式下 call_mcp_tool(kind=execute) 的 predicate 放行
   }
 });
 
-test('Swarm per-turn unique mcpServers[0].name + closure autoApproveToolNames: resumeSession refresh, newSession fallback, and cross-turn isolation', async () => {
+test('@spawn Swarm per-turn unique mcpServers[0].name + closure autoApproveToolNames: resumeSession refresh, newSession fallback, and cross-turn isolation', async () => {
   const service = createService();
   const makeServer = (serverName, authFile) => [
     {
@@ -1997,7 +2002,7 @@ test('Pure in-memory coordinator bridge isolation: allow_once for own dsh_swarm_
   }
 });
 
-test('showToolProgressInReasoning defaults to false & normalizeHostUsageForContext scales multi-hop usage without mutating billing snapshot', async () => {
+test('@spawn showToolProgressInReasoning defaults to false & normalizeHostUsageForContext scales multi-hop usage without mutating billing snapshot', async () => {
   assert.equal(ACP_CONFIG_DEFAULTS.showToolProgressInReasoning, false);
 
   // 1. Pure unit tests for normalizeHostUsageForContext
@@ -2293,5 +2298,274 @@ test('ACP-P1-1: monotonic turnIndex across failed/errored turns prevents tool bl
     assert.equal(wSnap2.tools.filter((t) => t.turnIndex === 2).length, 1);
   } finally {
     service.dispose();
+  }
+});
+
+test('Argument-level guard for kb_inspect in readOnlyMcpTools blocks mutating sync in plan/read-only and allows read-only/dry_run modes (in-memory)', async () => {
+  const allowlist = ['workspace-kb_workspace-kb/kb_inspect', 'workspace-kb/kb_inspect'];
+
+  // 1. Allowed read-only modes via call_mcp_tool (Arguments object & JSON string) and direct names
+  for (const mode of ['stats', 'STATS', 'context', 'relations', 'trace']) {
+    assert.equal(
+      matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+        args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect', Arguments: { mode } },
+      }),
+      true,
+      `call_mcp_tool kb_inspect mode=${mode} should pass`
+    );
+    assert.equal(
+      matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_workspace-kb_kb_inspect', {
+        args: { mode },
+      }),
+      true,
+      `direct mcp_*_kb_inspect mode=${mode} should pass`
+    );
+    assert.equal(
+      matchesReadOnlyMcpAllowlist(allowlist, 'workspace-kb/kb_inspect', {
+        rawInput: JSON.stringify({ mode }),
+      }),
+      true,
+      `slash kb_inspect mode=${mode} should pass`
+    );
+  }
+
+  // 2. mode="sync" WITH strict boolean dry_run: true is allowed (case-insensitive mode)
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: {
+        ServerName: 'workspace-kb_workspace-kb',
+        ToolName: 'kb_inspect',
+        Arguments: JSON.stringify({ mode: 'SYNC', dry_run: true }),
+      },
+    }),
+    true
+  );
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_kb_inspect', {
+      args: { mode: 'sync', dry_run: true },
+    }),
+    true
+  );
+
+  // 3. mode="sync" WITHOUT dry_run: true MUST be blocked (all variants)
+  const blockedSyncCases = [
+    { mode: 'sync' },
+    { mode: 'SYNC' },
+    { mode: '  Sync  ' },
+    { mode: 'sync', dry_run: false },
+    { mode: 'sync', dry_run: 'true' },
+    { mode: 'sync', dry_run: 1 },
+    { mode: 'sync', dryRun: true },
+    { Mode: 'sync' },
+  ];
+  for (const argsObj of blockedSyncCases) {
+    assert.equal(
+      matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+        args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect', Arguments: argsObj },
+      }),
+      false,
+      `call_mcp_tool must block ${JSON.stringify(argsObj)}`
+    );
+    assert.equal(
+      matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_kb_inspect', { args: argsObj }),
+      false,
+      `direct mcp_*_kb_inspect must block ${JSON.stringify(argsObj)}`
+    );
+    assert.equal(
+      isBlockedKbInspectWriteCall('kb_inspect', { args: argsObj }),
+      true,
+      `isBlockedKbInspectWriteCall must flag ${JSON.stringify(argsObj)}`
+    );
+  }
+
+  // 4. Fail-closed on missing args, unknown mode, malformed JSON, and dual-source smuggling
+  assert.equal(matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_kb_inspect', {}), false);
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'call_mcp_tool', {
+      args: { ServerName: 'workspace-kb', ToolName: 'kb_inspect' },
+    }),
+    false
+  );
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_kb_inspect', { rawInput: '{not-json' }),
+    false
+  );
+  assert.equal(
+    matchesReadOnlyMcpAllowlist(allowlist, 'mcp_workspace-kb_kb_inspect', {
+      args: { mode: 'stats' },
+      rawInput: JSON.stringify({ mode: 'sync' }),
+    }),
+    false,
+    'dual-source args/rawInput mismatch must fail closed'
+  );
+  assert.equal(
+    isKbInspectArgsReadOnly(
+      {
+        args: { ServerName: 'workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'stats' } },
+        rawInput: JSON.stringify({ ServerName: 'workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'sync' } }),
+      },
+      { isWrapper: true }
+    ),
+    false
+  );
+
+  // 5. End-to-end permission decisions in _decideDirectTurnPermission & _handlePermissionRequest
+  const SINGLE_ALLOW = [
+    { optionId: 'allow_once', name: 'Allow Once', kind: 'allow_once' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ];
+  const svc = createService({
+    autoApproveReadOnly: true,
+    readOnlyMcpTools: ['workspace-kb_workspace-kb/kb_inspect'],
+  });
+  try {
+    const planTurn = {
+      workerKey: 'kb-plan-worker',
+      deniedActions: [],
+      autoApproveToolNames: null,
+      mode: 'plan',
+      accessMode: 'read-only',
+      resolvedWriteRoots: [],
+    };
+    // Read-only stats allowed in plan/read-only
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        planTurn,
+        'call_mcp_tool',
+        'execute',
+        {
+          name: 'call_mcp_tool',
+          kind: 'execute',
+          args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'stats' } },
+        },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    // Dry-run sync allowed in plan/read-only
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        planTurn,
+        'call_mcp_tool',
+        'execute',
+        {
+          name: 'call_mcp_tool',
+          kind: 'execute',
+          args: {
+            ServerName: 'workspace-kb_workspace-kb',
+            ToolName: 'kb_inspect',
+            Arguments: { mode: 'sync', dry_run: true },
+          },
+        },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    // A broken wrapper target must not fall through to a generic read approval.
+    const write = { ServerName: 'workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'sync' } };
+    for (const rawInput of ['{invalid', { ...write, ToolName: 'kb_search' }]) {
+      assert.deepEqual(
+        svc._decideDirectTurnPermission(planTurn, 'call_mcp_tool', 'read',
+          { name: 'call_mcp_tool', kind: 'read', args: write, rawInput }, SINGLE_ALLOW),
+        { outcome: 'cancelled' }
+      );
+    }
+    // Real sync DENIED in plan/read-only (even if ACP reports toolKind='read'!)
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        planTurn,
+        'call_mcp_tool',
+        'execute',
+        {
+          name: 'call_mcp_tool',
+          kind: 'execute',
+          args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'sync' } },
+        },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.deepEqual(
+      svc._decideDirectTurnPermission(
+        planTurn,
+        'mcp_workspace-kb_workspace-kb_kb_inspect',
+        'read',
+        { name: 'mcp_workspace-kb_workspace-kb_kb_inspect', kind: 'read', args: { mode: 'SYNC' } },
+        SINGLE_ALLOW
+      ),
+      { outcome: 'cancelled' }
+    );
+
+    // Main chat plan mode: stats passes, real sync hard-denied (even with toolKind='read')
+    const mockClient = { procEpoch: 9 };
+    svc.client = mockClient;
+    const chatSessionId = 'kb-chat-plan';
+    const acpId = 'acp-kb-plan';
+    const token = Symbol('kb-plan');
+    svc.acpToDshSession.set(acpId, chatSessionId);
+    svc.activeAcpSessionLeases.set(acpId, token);
+    svc.activeChatTurns.set(chatSessionId, {
+      acpSessionId: acpId,
+      turnToken: token,
+      mode: 'plan',
+      abortController: new AbortController(),
+    });
+    const rec = svc._ensureSessionRecord(chatSessionId);
+    rec.lastTurn = { deniedCount: 0 };
+
+    assert.deepEqual(
+      await svc._handlePermissionRequest(
+        {
+          sessionId: acpId,
+          toolCall: {
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'relations' } },
+          },
+          options: SINGLE_ALLOW,
+        },
+        'req-kb-1',
+        9,
+        mockClient
+      ),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.deepEqual(
+      await svc._handlePermissionRequest(
+        {
+          sessionId: acpId,
+          toolCall: {
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            args: { ServerName: 'workspace-kb_workspace-kb', ToolName: 'kb_inspect', Arguments: { mode: 'sync' } },
+          },
+          options: SINGLE_ALLOW,
+        },
+        'req-kb-2',
+        9,
+        mockClient
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.deepEqual(
+      await svc._handlePermissionRequest(
+        {
+          sessionId: acpId,
+          toolCall: {
+            name: 'kb_inspect',
+            kind: 'read',
+            args: { mode: 'sync', dry_run: false },
+          },
+          options: SINGLE_ALLOW,
+        },
+        'req-kb-3',
+        9,
+        mockClient
+      ),
+      { outcome: 'cancelled' }
+    );
+    assert.equal(rec.lastTurn.deniedCount, 2);
+  } finally {
+    svc.dispose();
   }
 });

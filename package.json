@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-acp",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "commonjs",
   "main": "index.js",
   "description": "Compliant Antigravity ACP (Route A) provider and subagent backend for DeepSeek Harness: spawns unmodified official `agy acp` over JSON-RPC stdio with live tool/diff timeline and interactive permission approvals.",
@@ -80,6 +80,8 @@
   "scripts": {
     "check": "node --check index.js && node --check client.js && node --check runtime.js && node --check src/protocol.js && node --check src/acp-client.js && node --check src/service.js && node --check src/adapter.js",
     "test": "node --test --test-isolation=none test/acp-client.test.mjs test/adapter.test.mjs test/service.test.mjs test/client.test.mjs",
+    "test:sandbox": "node --test --test-isolation=none --test-skip-pattern=@spawn test/acp-client.test.mjs test/adapter.test.mjs test/service.test.mjs test/client.test.mjs",
+    "test:spawn": "node --test --test-isolation=none --test-name-pattern=@spawn test/acp-client.test.mjs test/adapter.test.mjs test/service.test.mjs test/client.test.mjs",
     "test:ci": "node --test test/acp-client.test.mjs test/adapter.test.mjs test/service.test.mjs test/client.test.mjs"
   },
   "displayName": "Antigravity ACP",

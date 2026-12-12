@@ -115,6 +115,140 @@ const SWARM_BRIDGE_DIRECT_TOOL_RE = /^mcp_dsh_swarm_(?:bridge|coord)(?:_|$)/i;
 const SWARM_BRIDGE_SERVER_NAME_RE = /^dsh_swarm_(?:bridge|coord)(?:_|$)/i;
 const MCP_WRAPPER_SERVER_FIELDS = Object.freeze(['ServerName', 'serverName', 'server_name']);
 const MCP_WRAPPER_TOOL_FIELDS = Object.freeze(['ToolName', 'toolName', 'tool_name']);
+const MCP_WRAPPER_ARG_FIELDS = Object.freeze(['Arguments', 'arguments', 'args', 'input', 'params']);
+const KB_INSPECT_READ_ONLY_MODES = Object.freeze(new Set(['stats', 'context', 'relations', 'trace']));
+
+function parsePlainObjectOrNull(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  let payload = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, value: null };
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, value: null };
+    }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ok: false, value: null };
+  }
+  return { ok: true, value: payload };
+}
+
+function extractKbInspectArgPayloads(toolCall, { isWrapper = false } = {}) {
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) {
+    return { ok: false, payloads: [] };
+  }
+  const payloads = [];
+  for (const raw of [toolCall.args, toolCall.rawInput]) {
+    const parsed = parsePlainObjectOrNull(raw);
+    if (!parsed.ok) return { ok: false, payloads: [] };
+    if (!parsed.value) continue;
+    if (!isWrapper) {
+      payloads.push(parsed.value);
+      continue;
+    }
+    let foundContainer = false;
+    for (const field of MCP_WRAPPER_ARG_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(parsed.value, field)) continue;
+      const inner = parsePlainObjectOrNull(parsed.value[field]);
+      if (!inner.ok || !inner.value) return { ok: false, payloads: [] };
+      payloads.push(inner.value);
+      foundContainer = true;
+    }
+    const hasTopLevelKbKey = Object.keys(parsed.value).some((key) => {
+      const lower = key.toLowerCase();
+      return lower === 'mode' || lower === 'dry_run';
+    });
+    if (hasTopLevelKbKey) {
+      payloads.push(parsed.value);
+    } else if (!foundContainer) {
+      return { ok: false, payloads: [] };
+    }
+  }
+  return { ok: payloads.length > 0, payloads };
+}
+
+/**
+ * Argument-level guard for `kb_inspect`: only pure read-only modes
+ * (`stats`, `context`, `relations`, `trace`) or `mode: "sync"` with strict
+ * boolean `dry_run: true` may pass read-only auto-approval.
+ * Fail-closed on missing/malformed/conflicting arguments across `args` & `rawInput`.
+ */
+function isKbInspectArgsReadOnly(toolCall, { isWrapper = false } = {}) {
+  const extracted = extractKbInspectArgPayloads(toolCall, { isWrapper });
+  if (!extracted.ok || extracted.payloads.length === 0) return false;
+
+  let agreedMode = null;
+  let agreedDryRun = null;
+
+  for (const payload of extracted.payloads) {
+    let modeVal = null;
+    for (const key of Object.keys(payload)) {
+      if (key.toLowerCase() !== 'mode') continue;
+      const val = payload[key];
+      if (typeof val !== 'string') return false;
+      const norm = val.trim().toLowerCase();
+      if (!norm) return false;
+      if (modeVal !== null && modeVal !== norm) return false;
+      modeVal = norm;
+    }
+    if (!modeVal) return false;
+
+    let dryRunSeen = false;
+    let dryRunStrictTrue = false;
+    for (const key of Object.keys(payload)) {
+      if (key.toLowerCase() !== 'dry_run') continue;
+      const val = payload[key];
+      const isStrictTrue = key === 'dry_run' && val === true;
+      if (dryRunSeen && dryRunStrictTrue !== isStrictTrue) return false;
+      dryRunSeen = true;
+      dryRunStrictTrue = isStrictTrue;
+    }
+
+    if (modeVal === 'sync') {
+      if (!dryRunStrictTrue) return false;
+    } else if (!KB_INSPECT_READ_ONLY_MODES.has(modeVal)) {
+      return false;
+    }
+
+    if (agreedMode !== null && (agreedMode !== modeVal || agreedDryRun !== dryRunStrictTrue)) {
+      return false;
+    }
+    agreedMode = modeVal;
+    agreedDryRun = dryRunStrictTrue;
+  }
+
+  return agreedMode !== null;
+}
+
+/**
+ * Detect whether a tool call targets `kb_inspect` with non-read-only arguments
+ * (e.g. `mode: "sync"` without `dry_run: true`, or malformed/unverifiable args).
+ * Blocks auto-approval even if ACP reports a read-only `toolKind`.
+ */
+function isBlockedKbInspectWriteCall(toolName, toolCall) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  const lowerName = toolName.trim().toLowerCase();
+  if (!lowerName) return false;
+  if (lowerName === 'call_mcp_tool') {
+    const target = parseMcpWrapperTarget(toolCall);
+    // An ambiguous wrapper cannot prove that the target is read-only. Do
+    // not fall back to the reported tool kind when args/rawInput disagree.
+    if (!target) return true;
+    if (target.toolLower !== 'kb_inspect') return false;
+    return !isKbInspectArgsReadOnly(toolCall, { isWrapper: true });
+  }
+  if (
+    lowerName === 'kb_inspect' ||
+    lowerName.endsWith('/kb_inspect') ||
+    lowerName.endsWith('_kb_inspect')
+  ) {
+    return !isKbInspectArgsReadOnly(toolCall, { isWrapper: false });
+  }
+  return false;
+}
 
 function extractSingleStringFieldStrict(payload, fields) {
   let found = null;
@@ -187,7 +321,11 @@ function matchesReadOnlyMcpAllowlist(allowlist, toolName, toolCall) {
     const target = parseMcpWrapperTarget(toolCall);
     if (!target) return false;
     const canonical = `${target.serverLower}/${target.toolLower}`;
-    return entries.some((entry) => entry.toLowerCase() === canonical);
+    if (!entries.some((entry) => entry.toLowerCase() === canonical)) return false;
+    if (target.toolLower === 'kb_inspect') {
+      return isKbInspectArgsReadOnly(toolCall, { isWrapper: true });
+    }
+    return true;
   }
 
   for (const entry of entries) {
@@ -196,6 +334,9 @@ function matchesReadOnlyMcpAllowlist(allowlist, toolName, toolCall) {
     const serverLower = entry.slice(0, slashIdx).toLowerCase();
     const toolLower = entry.slice(slashIdx + 1).toLowerCase();
     if (lowerName === `${serverLower}/${toolLower}` || lowerName === `mcp_${serverLower}_${toolLower}`) {
+      if (toolLower === 'kb_inspect') {
+        return isKbInspectArgsReadOnly(toolCall, { isWrapper: false });
+      }
       return true;
     }
   }
@@ -1341,9 +1482,11 @@ class AgyAcpService {
       return { outcome: 'cancelled' };
     }
 
+    const isBlockedWriteInspect = isBlockedKbInspectWriteCall(toolName, toolCall);
     const isAllowedReadOnly =
-      isReadOnlyToolKind(toolKind) ||
-      matchesReadOnlyMcpAllowlist(this.config.readOnlyMcpTools, toolName, toolCall);
+      !isBlockedWriteInspect &&
+      (isReadOnlyToolKind(toolKind) ||
+        matchesReadOnlyMcpAllowlist(this.config.readOnlyMcpTools, toolName, toolCall));
 
     // 4b. Plan mode hard-denies all non-read requests with `{ outcome: 'cancelled' }` (never presents Allow card)
     if (effectiveMode === 'plan' && !isAllowedReadOnly) {
@@ -1474,9 +1617,11 @@ class AgyAcpService {
 
     const mode = directTurn.mode || 'default';
     const accessMode = directTurn.accessMode; // 'read-only' | 'workspace-write' | 'full-access' | null
+    const isBlockedWriteInspect = isBlockedKbInspectWriteCall(toolName, toolCall);
     const isAllowedReadOnly =
-      isReadOnlyToolKind(toolKind) ||
-      matchesReadOnlyMcpAllowlist(this.config.readOnlyMcpTools, toolName, toolCall);
+      !isBlockedWriteInspect &&
+      (isReadOnlyToolKind(toolKind) ||
+        matchesReadOnlyMcpAllowlist(this.config.readOnlyMcpTools, toolName, toolCall));
 
     // 2. Read-only parent sandbox or Plan mode: hard deny everything non-read
     if (accessMode === 'read-only' || mode === 'plan') {
@@ -2662,6 +2807,8 @@ module.exports = {
   normalizeHostUsageForContext,
   matchesExactAutoApproveTool,
   matchesReadOnlyMcpAllowlist,
+  isKbInspectArgsReadOnly,
+  isBlockedKbInspectWriteCall,
   pickSingleUseAllowOption,
   pickDenyOption,
   MAX_CACHED_SESSIONS,
