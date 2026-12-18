@@ -14,7 +14,7 @@ npm install dsh-agy-acp@latest
 
 ## 架构概览（路线 A）
 
-- **Provider 路由**：在 DSH 模型选择器暴露 `agy-acp/<model>`（例如 `agy-acp/gemini-4-neon-high`、`agy-acp/claude-opus-5-5-high`），动态同步 `agy acp` 的 `models.availableModels`。
+- **Provider 路由**：在 DSH 模型选择器暴露 `agy-acp/<model>`（例如 `agy-acp/gemini-4-neon-high`、`agy-acp/gemini-helium-high`、`agy-acp/claude-opus-5-5-high`），动态同步 `agy acp` 的 `models.availableModels`。
 - **原生 Agent Loop**：用户输入（文本 / 图片）经 `AgyAcpAdapter` 发往官方 `agy acp` 的 `session/prompt`，由 AGY 自主完成思考、工具调用、编辑与最终回复。
 - **实时流式呈现与交互审批**：
   - `agent_thought_chunk` → DSH `reasoning-delta`（默认保持思考区纯净，不再混入工具日志；可按需开启 `showToolProgressInReasoning` 附加单行 `[AGY Tool]` 进度摘要）

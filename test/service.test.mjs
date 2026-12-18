@@ -70,6 +70,28 @@ test('normalizeModelSpec supports agy-acp/*, agy/*, aliases, and rejects foreign
       modelId: 'gemini-4-carbon-high',
       canonicalKey: 'agy-acp/gemini-4-carbon-high',
     });
+    assert.deepEqual(service.normalizeModelSpec('agy/helium'), {
+      ok: true,
+      modelId: 'gemini-helium-high',
+      canonicalKey: 'agy-acp/gemini-helium-high',
+    });
+    assert.deepEqual(service.normalizeModelSpec('agy-acp/gemini-helium-xhigh'), {
+      ok: true,
+      modelId: 'gemini-helium-xhigh',
+      canonicalKey: 'agy-acp/gemini-helium-xhigh',
+    });
+    const knownModels = service.peekModels();
+    for (const [id, thoughtLevel] of [
+      ['gemini-helium-high', 'high'],
+      ['gemini-helium-xhigh', 'xhigh'],
+      ['gemini-helium-medium', 'medium'],
+      ['gemini-helium-low', 'low'],
+    ]) {
+      assert.ok(
+        knownModels.some((m) => m.id === id && m.baseModel === 'gemini-helium' && m.thoughtLevel === thoughtLevel),
+        `missing expected static catalog entry: ${id}`
+      );
+    }
     assert.deepEqual(service.normalizeModelSpec('agy/orchestrator'), {
       ok: true,
       modelId: 'gemini-pro-orchestrator',

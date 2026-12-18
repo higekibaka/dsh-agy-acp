@@ -1,5 +1,11 @@
 # 变更日志
 
+## [0.2.7] - 2026-12-19
+
+### 新增
+
+- `src/protocol.js` 的静态兜底目录 `DEFAULT_KNOWN_MODELS` 与 `MODEL_ALIASES` 补齐 `Gemini Helium` 四档（`gemini-helium-{high,xhigh,medium,low}` 与 `helium` 短别名），使冷启动未探测前的 `peekModels()` 即可发现 Helium（保留 `hydrogen` 向后兼容）。
+
 ## [0.2.6] - 2026-12-13
 
 ### 修复

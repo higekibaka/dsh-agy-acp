@@ -72,6 +72,7 @@ const MODEL_ALIASES = Object.freeze(
     sonnet: 'claude-sonnet-5-5-high',
     hydrogen: 'gemini-4-hydrogen-high',
     carbon: 'gemini-4-carbon-high',
+    helium: 'gemini-helium-high',
     orchestrator: 'gemini-pro-orchestrator',
   })
 );
@@ -88,6 +89,10 @@ const DEFAULT_KNOWN_MODELS = Object.freeze([
   Object.freeze({ id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', baseModel: 'gemini-4-carbon', thoughtLevel: 'high' }),
   Object.freeze({ id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', baseModel: 'gemini-4-carbon', thoughtLevel: 'medium' }),
   Object.freeze({ id: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)', baseModel: 'gemini-4-carbon', thoughtLevel: 'low' }),
+  Object.freeze({ id: 'gemini-helium-high', name: 'Gemini Helium (High)', baseModel: 'gemini-helium', thoughtLevel: 'high' }),
+  Object.freeze({ id: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)', baseModel: 'gemini-helium', thoughtLevel: 'xhigh' }),
+  Object.freeze({ id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', baseModel: 'gemini-helium', thoughtLevel: 'medium' }),
+  Object.freeze({ id: 'gemini-helium-low', name: 'Gemini Helium (Low)', baseModel: 'gemini-helium', thoughtLevel: 'low' }),
   Object.freeze({ id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)', baseModel: 'gemini-4-hydrogen', thoughtLevel: 'high' }),
   Object.freeze({ id: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)', baseModel: 'gemini-4-hydrogen', thoughtLevel: 'xhigh' }),
   Object.freeze({ id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)', baseModel: 'gemini-4-hydrogen', thoughtLevel: 'medium' }),
